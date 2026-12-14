@@ -320,6 +320,7 @@ pub struct Settings {
     pub menubar_desktop: bool,
     pub menubar_tray: bool,
     pub menubar_autohide: bool,
+    pub menubar_reveal_delay_ms: u32,
     pub hot: [HotAction; 4],
     pub stage: bool,
     pub switcher: bool,
@@ -405,6 +406,7 @@ impl Default for Settings {
             menubar_desktop: false,
             menubar_tray: false,
             menubar_autohide: false,
+            menubar_reveal_delay_ms: 800,
             hot: [HotAction::None; 4],
             stage: false,
             switcher: true,
@@ -810,6 +812,11 @@ impl Settings {
                         s.menubar_autohide = b;
                     }
                 }
+                "menubar_reveal_delay_ms" => {
+                    if let Ok(ms @ (300 | 800 | 1500)) = v.parse() {
+                        s.menubar_reveal_delay_ms = ms;
+                    }
+                }
                 "menubar_material" => {
                     if let Some(b) = parse_bool(v) {
                         s.menubar_material = b;
@@ -980,6 +987,10 @@ impl Settings {
         text.push_str(&format!("dock_hide_delay={}\n", self.dock_hide_delay));
         text.push_str(&format!("main_display={}\n", self.main_display));
         text.push_str(&format!("menubar_autohide={}\n", self.menubar_autohide));
+        text.push_str(&format!(
+            "menubar_reveal_delay_ms={}\n",
+            self.menubar_reveal_delay_ms
+        ));
         text.push_str(&format!(
             "quick_power_actions={}\n",
             self.quick_power_actions
@@ -1238,6 +1249,23 @@ menubar_style=glass
         let on = Settings::parse("menubar_autohide=true");
         assert!(on.menubar_autohide);
         assert!(Settings::parse(&on.serialize()).menubar_autohide);
+        assert_eq!(Settings::default().menubar_reveal_delay_ms, 800);
+        assert_eq!(
+            Settings::parse("menubar_reveal_delay_ms=0").menubar_reveal_delay_ms,
+            800
+        );
+        assert_eq!(
+            Settings::parse("menubar_reveal_delay_ms=999").menubar_reveal_delay_ms,
+            800
+        );
+        for preset in [300, 800, 1500] {
+            let parsed = Settings::parse(&format!("menubar_reveal_delay_ms={preset}"));
+            assert_eq!(parsed.menubar_reveal_delay_ms, preset);
+            assert_eq!(
+                Settings::parse(&parsed.serialize()).menubar_reveal_delay_ms,
+                preset
+            );
+        }
         let d = Settings::default();
         assert!(
             !d.takeover && d.menubar && d.notch_enabled && d.dock_enabled && d.notch.reserves()

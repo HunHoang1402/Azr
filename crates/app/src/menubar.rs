@@ -11,7 +11,7 @@ use azr_ui::gfx::Gfx;
 use azr_ui::glass::Tier;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -829,13 +829,15 @@ impl Bar {
         let dragging = unsafe {
             GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
         };
-        let action = self.auto.tick(
+        let reveal_delay = Duration::from_millis(prefs::get().menubar_reveal_delay_ms as u64);
+        let action = self.auto.tick_with_delay(
             Instant::now(),
             (p.x, p.y),
             self.popup.rect,
             self.dpi,
             busy,
             dragging,
+            reveal_delay,
         );
         self.apply_autohide(action);
     }

@@ -24,6 +24,7 @@ pub struct BarAutoHide {
     hidden: bool,
     idle: IdleTimer,
     reveal: RevealZone,
+    reveal_delay: Duration,
 }
 
 impl Default for BarAutoHide {
@@ -32,6 +33,7 @@ impl Default for BarAutoHide {
             hidden: false,
             idle: IdleTimer::default(),
             reveal: RevealZone::new(false),
+            reveal_delay: REVEAL_DELAY,
         }
     }
 }
@@ -39,6 +41,10 @@ impl Default for BarAutoHide {
 impl BarAutoHide {
     pub fn hidden(&self) -> bool {
         self.hidden
+    }
+
+    pub fn set_reveal_delay(&mut self, delay: Duration) {
+        self.reveal_delay = delay;
     }
 
     /// `bar` is the bar's screen rect as (x, y, w, h). `busy` means a menu or popup
@@ -53,6 +59,21 @@ impl BarAutoHide {
         busy: bool,
         dragging: bool,
     ) -> Action {
+        self.tick_with_delay(now, cursor, bar, dpi, busy, dragging, self.reveal_delay)
+    }
+
+    /// Same as [`Self::tick`], using an explicit top-edge reveal dwell duration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_with_delay(
+        &mut self,
+        now: Instant,
+        cursor: (i32, i32),
+        bar: (i32, i32, i32, i32),
+        dpi: f32,
+        busy: bool,
+        dragging: bool,
+        reveal_delay: Duration,
+    ) -> Action {
         let (x, y, w, h) = bar;
         let corner = (CORNER * dpi).round() as i32;
         let depth = (REVEAL_DEPTH * dpi).round().max(1.0) as i32;
@@ -60,7 +81,7 @@ impl BarAutoHide {
         if self.hidden {
             if self
                 .reveal
-                .should_reveal_after(now, edge && !dragging, REVEAL_DELAY)
+                .should_reveal_after(now, edge && !dragging, reveal_delay)
             {
                 return self.show();
             }
@@ -236,5 +257,43 @@ mod tests {
             b.tick(t + REVEAL_DELAY, (300, 2), BAR, 1.5, false, false),
             Show
         );
+    }
+
+    #[test]
+    fn custom_reveal_delay_controls_dwell_threshold() {
+        let start = Instant::now();
+        let fast = Duration::from_millis(300);
+        let mut b = hidden_bar(start);
+        let t = start + Duration::from_secs(1);
+        assert_eq!(
+            b.tick_with_delay(t, (300, 0), BAR, 1.0, false, false, fast),
+            None
+        );
+        assert_eq!(
+            b.tick_with_delay(
+                t + Duration::from_millis(299),
+                (300, 0),
+                BAR,
+                1.0,
+                false,
+                false,
+                fast
+            ),
+            None
+        );
+        assert_eq!(
+            b.tick_with_delay(t + fast, (300, 0), BAR, 1.0, false, false, fast),
+            Show
+        );
+
+        let slow = Duration::from_millis(1500);
+        let mut b2 = hidden_bar(start);
+        b2.set_reveal_delay(slow);
+        assert_eq!(b2.tick(t, (300, 0), BAR, 1.0, false, false), None);
+        assert_eq!(
+            b2.tick(t + REVEAL_DELAY, (300, 0), BAR, 1.0, false, false),
+            None
+        );
+        assert_eq!(b2.tick(t + slow, (300, 0), BAR, 1.0, false, false), Show);
     }
 }

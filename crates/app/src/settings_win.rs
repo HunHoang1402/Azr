@@ -189,6 +189,7 @@ enum Action {
     DesktopButton,
     TrayButton,
     BarAutohide,
+    BarRevealDelay(u32),
     BarStyle(u8),
     HotCycle(usize),
     HotAction(usize, azr_core::settings::HotAction),
@@ -2150,6 +2151,19 @@ impl Win {
                                 Action::BarAutohide,
                             ),
                             RowDef::Segments(
+                                prefs::tr("Menu bar reveal delay"),
+                                vec![
+                                    (prefs::tr("Fast"), Action::BarRevealDelay(300)),
+                                    (prefs::tr("Balanced"), Action::BarRevealDelay(800)),
+                                    (prefs::tr("Slow"), Action::BarRevealDelay(1500)),
+                                ],
+                                match s.menubar_reveal_delay_ms {
+                                    300 => 0,
+                                    1500 => 2,
+                                    _ => 1,
+                                },
+                            ),
+                            RowDef::Segments(
                                 prefs::tr("Battery percentage"),
                                 vec![
                                     (prefs::tr("Inside"), Action::BatteryPct(1)),
@@ -3692,6 +3706,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(Action::TrayButton) => prefs::update(|s| s.menubar_tray = !s.menubar_tray),
                 Some(Action::BarAutohide) => {
                     prefs::update(|s| s.menubar_autohide = !s.menubar_autohide)
+                }
+                Some(Action::BarRevealDelay(ms)) => {
+                    prefs::update(|s| s.menubar_reveal_delay_ms = ms)
                 }
                 Some(Action::DockOn) => prefs::update(|s| s.dock_enabled = !s.dock_enabled),
                 Some(Action::NotchOn) => prefs::update(|s| s.notch_enabled = !s.notch_enabled),
