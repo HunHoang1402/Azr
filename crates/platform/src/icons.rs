@@ -128,6 +128,81 @@ pub fn load(path: &str, px: i32) -> Option<Bitmap> {
     }
 }
 
+/// Pixels of an icon handle owned by any process in this session (tray icons
+/// arrive as 32-bit handles, sign-extended per WOW64 rules).
+pub fn from_hicon(handle: u32, px: i32) -> Option<Bitmap> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, HICON, ICONINFO};
+    unsafe {
+        let mut ii = ICONINFO::default();
+        GetIconInfo(HICON(handle as i32 as isize as *mut _), &mut ii).ok()?;
+        let dib = |hbmp: windows::Win32::Graphics::Gdi::HBITMAP| -> Option<(u32, u32, Vec<u8>)> {
+            if hbmp.is_invalid() {
+                return None;
+            }
+            let mut bm = BITMAP::default();
+            let got = GetObjectW(
+                HGDIOBJ(hbmp.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut _),
+            );
+            if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+                return None;
+            }
+            let (w, h) = (bm.bmWidth as u32, bm.bmHeight as u32);
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let dc = GetDC(None);
+            let lines = GetDIBits(
+                dc,
+                hbmp,
+                0,
+                h,
+                Some(buf.as_mut_ptr() as *mut _),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(None, dc);
+            (lines != 0).then_some((w, h, buf))
+        };
+        let color = dib(ii.hbmColor);
+        let mask = dib(ii.hbmMask);
+        let _ = DeleteObject(HGDIOBJ(ii.hbmColor.0));
+        let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0));
+        let (w, h, mut buf) = color?;
+        if buf.chunks_exact(4).all(|p| p[3] == 0) {
+            // Legacy icon without alpha: opaque where the AND mask is black.
+            let m = mask.filter(|(mw, mh, _)| *mw == w && *mh >= h);
+            for (i, p) in buf.chunks_exact_mut(4).enumerate() {
+                p[3] = match &m {
+                    Some((_, _, mb)) if mb[i * 4] != 0 => 0,
+                    _ => 255,
+                };
+            }
+        }
+        Some(fit(Bitmap { w, h, bgra: buf }, px.max(1) as u32))
+    }
+}
+
+/// True when every visible pixel is grey (white/black template icons made for
+/// a dark or light taskbar), i.e. the picture carries no brand colour.
+pub fn is_monochrome(b: &Bitmap) -> bool {
+    b.bgra
+        .chunks(4)
+        .filter(|p| p[3] > 32)
+        .all(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) < 24)
+}
+
 pub fn thumbnail(path: &str, px: i32) -> Option<Bitmap> {
     unsafe {
         let factory: IShellItemImageFactory =
@@ -316,5 +391,26 @@ pub fn spawn_worker(px: i32, notify: impl Fn() + Send + 'static) -> Worker {
     Worker {
         requests: req_tx,
         results: res_rx,
+    }
+}
+
+#[cfg(test)]
+mod hicon_tests {
+    #[test]
+    fn system_icon_converts_to_visible_pixels() {
+        use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
+        let h = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap();
+        let b = super::from_hicon(h.0 as usize as u32, 24).expect("bitmap");
+        assert!(b.w > 0 && b.w <= 24 && b.h <= 24);
+        assert!(b.bgra.chunks(4).any(|p| p[3] > 0), "some pixels opaque");
+        assert!(b.bgra.chunks(4).any(|p| p[3] == 0), "corners transparent");
+        assert!(super::from_hicon(0, 24).is_none());
+        let px = |c: [u8; 4]| super::Bitmap {
+            w: 2,
+            h: 1,
+            bgra: [c, [0, 0, 0, 0]].concat(),
+        };
+        assert!(super::is_monochrome(&px([240, 240, 240, 255])));
+        assert!(!super::is_monochrome(&px([40, 90, 220, 255])));
     }
 }

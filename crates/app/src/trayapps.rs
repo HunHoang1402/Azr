@@ -32,9 +32,15 @@ pub fn list() -> Vec<TrayApp> {
     apps
 }
 
-/// Brings the app's real window back, or launches its executable if no window
-/// was found.
-pub fn open(app: &TrayApp) -> bool {
+/// Clicks the app's tray icon (or invokes it via UI Automation), falling back
+/// to restoring its main window or launching its executable.
+pub fn open(app: &TrayApp, anchor: (i32, i32)) -> bool {
+    if azr_platform::tray::send_click(app, false, anchor) {
+        return true;
+    }
+    if app.hwnd == 0 && azr_platform::tray::invoke_uia(app) {
+        return true;
+    }
     for &pid in &app.pids {
         if let Some(h) = enumerate::main_window_of(pid) {
             let maximized = states()

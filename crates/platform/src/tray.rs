@@ -1,12 +1,23 @@
 use std::collections::HashMap;
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-    REG_BINARY, REG_SZ,
+    REG_BINARY, REG_DWORD, REG_SZ,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, TreeScope_Descendants,
+    UIA_ButtonControlTypeId, UIA_InvokePatternId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, FindWindowW, PostMessageW, SetForegroundWindow, WM_CONTEXTMENU,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 use crate::wins::{enumerate, names};
@@ -32,14 +43,34 @@ const SYSTEM_TRAY: &[&str] = &[
     "mshta.exe",
     "windowsterminal.exe",
     "wt.exe",
+    // Desktop browsers / system tools that leave stale NotifyIconSettings entries
+    // even when running as normal windows without an active tray icon.
+    "msedge.exe",
+    "chrome.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "taskmgr.exe",
+    "zalocall.exe",
+    "mpc-hc64_nvo.exe",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayApp {
     pub name: String,
     pub exe: String,
     pub path: String,
     pub pids: Vec<u32>,
+    pub promoted: bool,
+    pub uia_id: String,
+    /// Owner window, icon id, callback message and NOTIFYICON version from
+    /// the tray listener; zero when the icon came from UI Automation.
+    pub hwnd: isize,
+    pub uid: u32,
+    pub callback: u32,
+    pub version: u32,
+    /// The icon the app registered (32-bit handle), 0 if unknown.
+    pub hicon: u32,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -95,9 +126,31 @@ fn read_value(key: HKEY, name: &str) -> Option<String> {
     )
 }
 
-/// Executables that currently own a notification-area icon, from the shell's
-/// per-icon settings, paired with the icon tooltip when the shell knows one.
-fn registry_names() -> Vec<(String, String)> {
+fn read_dword(key: HKEY, name: &str) -> Option<u32> {
+    let n = wide(name);
+    let mut ty = REG_DWORD;
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        let r = RegQueryValueExW(
+            key,
+            PCWSTR(n.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        if r == ERROR_SUCCESS && ty == REG_DWORD && size == 4 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+/// Executables known to Windows notification-area settings, paired with
+/// tooltip and `IsPromoted` flag (used for resolving exe paths and fallback).
+fn registry_names() -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     unsafe {
         let mut root = HKEY(std::ptr::null_mut());
@@ -138,7 +191,8 @@ fn registry_names() -> Vec<(String, String)> {
                         let file = file_name(&path);
                         if !file.is_empty() && !SYSTEM_TRAY.contains(&file.as_str()) {
                             let tip = read_value(key, "InitialTooltip").unwrap_or_default();
-                            out.push((file, tip.trim().to_string()));
+                            let promoted = read_dword(key, "IsPromoted").unwrap_or(0) != 0;
+                            out.push((file, tip.trim().to_string(), promoted));
                         }
                     }
                 }
@@ -335,56 +389,412 @@ fn display_name(exe: &str, tooltip: &str, path: Option<&str>) -> String {
     }
 }
 
-/// Running apps that own a notification-area icon. Every process sharing the
-/// executable is grouped, so quitting terminates the whole app.
-pub fn tray_apps(own_pid: u32) -> Vec<TrayApp> {
-    let mut tips: HashMap<String, String> = HashMap::new();
-    for (file, tip) in registry_names() {
-        let slot = tips.entry(file).or_default();
-        if slot.is_empty() {
-            *slot = tip;
+struct LiveUiaIcon {
+    name: String,
+    uia_id: String,
+    promoted: bool,
+}
+
+fn is_live_notify_icon(name: &str, aid: &str, from_overflow: bool) -> bool {
+    let n = name.trim();
+    if n.is_empty() {
+        return false;
+    }
+    let a = aid.to_lowercase();
+    if a == "systemtrayicon" || n.eq_ignore_ascii_case("show hidden icons") {
+        return false;
+    }
+    if from_overflow {
+        return true;
+    }
+    a.starts_with("notifyicon")
+}
+
+fn read_uia_window(uia: &IUIAutomation, hwnd: HWND, from_overflow: bool) -> Vec<LiveUiaIcon> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(root) = uia.ElementFromHandle(hwnd) else {
+            return out;
+        };
+        let Ok(cond) = uia.CreateTrueCondition() else {
+            return out;
+        };
+        let Ok(all) = root.FindAll(TreeScope_Descendants, &cond) else {
+            return out;
+        };
+        let count = all.Length().unwrap_or(0);
+        for i in 0..count {
+            let Ok(el) = all.GetElement(i) else { continue };
+            let Ok(ctrl) = el.CurrentControlType() else {
+                continue;
+            };
+            if ctrl != UIA_ButtonControlTypeId {
+                continue;
+            }
+            let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+            let aid = el
+                .CurrentAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            if !is_live_notify_icon(&name, &aid, from_overflow) {
+                continue;
+            }
+            out.push(LiveUiaIcon {
+                name: name.trim().to_string(),
+                uia_id: aid,
+                promoted: !from_overflow,
+            });
         }
     }
-    for file in stream_names() {
-        tips.entry(file).or_default();
+    out
+}
+
+fn overflow_window() -> Option<HWND> {
+    unsafe {
+        FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None)
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .or_else(|| {
+                FindWindowW(w!("NotifyIconOverflowWindow"), None)
+                    .ok()
+                    .filter(|h| !h.0.is_null())
+            })
     }
-    if tips.is_empty() {
-        return Vec::new();
+}
+
+/// Reads live notification-area icons directly from Windows UI Automation
+/// (`Shell_TrayWnd` for pinned icons, `TopLevelWindowForOverflowXamlIsland` /
+/// `NotifyIconOverflowWindow` for overflow icons).
+fn read_live_uia_icons() -> Vec<LiveUiaIcon> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(uia): Result<IUIAutomation, _> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(tb) = crate::shell::taskbar::real_tray() {
+            out.extend(read_uia_window(&uia, tb, false));
+        }
+        if let Some(ov) = overflow_window() {
+            out.extend(read_uia_window(&uia, ov, true));
+        }
+        out
     }
-    let mut groups: HashMap<String, (String, String, Vec<u32>)> = HashMap::new();
+}
+
+fn match_process_for_uia(
+    live: &LiveUiaIcon,
+    reg: &[(String, String, bool)],
+    running: &HashMap<String, (String, Vec<u32>)>,
+) -> Option<(String, String, Vec<u32>)> {
+    let lower_name = live.name.to_lowercase();
+    let lower_id = live.uia_id.to_lowercase();
+    for (file, tip, _) in reg {
+        let Some((path, pids)) = running.get(file) else {
+            continue;
+        };
+        let tip_l = tip.to_lowercase();
+        let stem = file.trim_end_matches(".exe");
+        if (!tip_l.is_empty()
+            && (lower_name == tip_l || lower_name.contains(&tip_l) || tip_l.contains(&lower_name)))
+            || (stem.len() >= 3 && (lower_name.contains(stem) || lower_id.contains(stem)))
+        {
+            return Some((file.clone(), path.clone(), pids.clone()));
+        }
+    }
+    for (file, (path, pids)) in running {
+        let stem = file.trim_end_matches(".exe");
+        if stem.len() >= 3 && (lower_name.contains(stem) || lower_id.contains(stem)) {
+            return Some((file.clone(), path.clone(), pids.clone()));
+        }
+    }
+    None
+}
+
+/// Live notification-area icons read directly from Windows UI Automation when
+/// available, with deduplicated fallback to `NotifyIconSettings` + running
+/// processes if the shell's UIA tree is unavailable.
+pub fn tray_apps(own_pid: u32) -> Vec<TrayApp> {
+    let reg = registry_names();
+    let mut running: HashMap<String, (String, Vec<u32>)> = HashMap::new();
     for (pid, file) in processes() {
-        if pid == 0 || pid == own_pid || !tips.contains_key(&file) {
+        if pid == 0 || pid == own_pid || SYSTEM_TRAY.contains(&file.as_str()) {
             continue;
         }
         let Some(path) = enumerate::exe_path_of_pid(pid) else {
             continue;
         };
-        let key = path.to_lowercase();
-        let entry = groups
-            .entry(key)
-            .or_insert_with(|| (file.clone(), path, Vec::new()));
-        entry.2.push(pid);
+        let entry = running.entry(file).or_insert_with(|| (path, Vec::new()));
+        entry.1.push(pid);
     }
-    let mut out: Vec<TrayApp> = groups
-        .into_iter()
-        .map(|(_, (exe, path, mut pids))| {
-            pids.sort_unstable();
-            pids.dedup();
-            let name = display_name(
-                &exe,
-                tips.get(&exe).map(String::as_str).unwrap_or(""),
-                Some(&path),
-            );
-            TrayApp {
-                name,
-                exe,
-                path,
-                pids,
+    for (_, pids) in running.values_mut() {
+        pids.sort_unstable();
+        pids.dedup();
+    }
+
+    let live = uia_apps(&reg, &running);
+    if crate::traylisten::active() {
+        // Apps that ignore TaskbarCreated (or are elevated) never re-add their
+        // icon to the listener; keep the ones Explorer still shows, if their
+        // process is known.
+        let mut out = from_listener(own_pid, &reg);
+        for a in live {
+            if !a.path.is_empty() && a.exe != "explorer.exe" && !out.iter().any(|o| o.exe == a.exe)
+            {
+                out.push(a);
             }
-        })
-        .collect();
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        }
+        return out;
+    }
+    if !live.is_empty() {
+        return live;
+    }
+    let mut tips: HashMap<String, (String, bool)> = HashMap::new();
+    if !reg.is_empty() {
+        for (file, tip, promoted) in reg {
+            let slot = tips.entry(file).or_insert_with(|| (String::new(), false));
+            if slot.0.is_empty() && !tip.is_empty() {
+                slot.0 = tip;
+            }
+            slot.1 |= promoted;
+        }
+    } else {
+        for file in stream_names() {
+            tips.entry(file).or_insert_with(|| (String::new(), false));
+        }
+    }
+    if tips.is_empty() {
+        return Vec::new();
+    }
+    let mut by_name: HashMap<String, TrayApp> = HashMap::new();
+    for (exe, (path, pids)) in running {
+        let Some((tip, promoted)) = tips.get(&exe) else {
+            continue;
+        };
+        let name = display_name(&exe, tip, Some(&path));
+        let name_key = name.trim().to_lowercase();
+        if let Some(existing) = by_name.get_mut(&name_key) {
+            existing.pids.extend(pids);
+            existing.pids.sort_unstable();
+            existing.pids.dedup();
+            existing.promoted |= *promoted;
+        } else {
+            by_name.insert(
+                name_key,
+                TrayApp {
+                    name,
+                    exe,
+                    path,
+                    pids,
+                    promoted: *promoted,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let mut out: Vec<TrayApp> = by_name.into_values().collect();
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
+}
+
+fn uia_apps(
+    reg: &[(String, String, bool)],
+    running: &HashMap<String, (String, Vec<u32>)>,
+) -> Vec<TrayApp> {
+    let live = read_live_uia_icons();
+    let mut by_key: HashMap<String, TrayApp> = HashMap::new();
+    for item in live {
+        if item.name.to_lowercase().contains("azr") {
+            continue;
+        }
+        let (exe, path, pids) = match_process_for_uia(&item, reg, running)
+            .unwrap_or_else(|| (item.name.to_lowercase(), String::new(), Vec::new()));
+        let key = if !item.uia_id.is_empty() {
+            item.uia_id.to_lowercase()
+        } else {
+            item.name.to_lowercase()
+        };
+        by_key.entry(key).or_insert(TrayApp {
+            name: item.name,
+            exe,
+            path,
+            pids,
+            promoted: item.promoted,
+            uia_id: item.uia_id,
+            ..Default::default()
+        });
+    }
+    let mut out: Vec<TrayApp> = by_key.into_values().collect();
+    out.sort_by_key(|a| a.name.to_lowercase());
+    out
+}
+
+/// Icons exactly as apps registered them with Shell_NotifyIcon, in the order
+/// they were added. Hidden icons and Azr's own icon are left out.
+fn from_listener(own_pid: u32, reg: &[(String, String, bool)]) -> Vec<TrayApp> {
+    let mut out = Vec::new();
+    for icon in crate::traylisten::icons() {
+        if icon.hidden {
+            continue;
+        }
+        let pid = crate::process::pid_of_window(icon.hwnd);
+        if pid == 0 || pid == own_pid {
+            continue;
+        }
+        let path = enumerate::exe_path_of_pid(pid).unwrap_or_default();
+        let exe = file_name(&path);
+        // Volume, network and Bluetooth icons belong to Explorer; Azr's menu
+        // bar has its own controls for them.
+        if exe == "explorer.exe" {
+            continue;
+        }
+        let tip = icon.tip.lines().next().unwrap_or("").trim().to_string();
+        let name = if tip.is_empty() {
+            display_name(&exe, "", (!path.is_empty()).then_some(path.as_str()))
+        } else {
+            tip
+        };
+        let promoted = reg.iter().any(|(f, _, p)| *p && *f == exe);
+        out.push(TrayApp {
+            name,
+            exe,
+            path,
+            pids: vec![pid],
+            promoted,
+            hwnd: icon.hwnd,
+            uid: icon.uid,
+            callback: icon.callback,
+            version: icon.version,
+            hicon: icon.hicon,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+fn uia_invoke_in_window(hwnd: HWND, match_fn: &dyn Fn(&str, &str) -> bool) -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(uia): Result<IUIAutomation, _> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let Ok(root) = uia.ElementFromHandle(hwnd) else {
+            return false;
+        };
+        let Ok(cond) = uia.CreateTrueCondition() else {
+            return false;
+        };
+        let Ok(all) = root.FindAll(TreeScope_Descendants, &cond) else {
+            return false;
+        };
+        let count = all.Length().unwrap_or(0);
+        for i in 0..count {
+            let Ok(el) = all.GetElement(i) else { continue };
+            let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+            let aid = el
+                .CurrentAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            if !match_fn(&name, &aid) {
+                continue;
+            }
+            if let Ok(pat) =
+                el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            {
+                if pat.Invoke().is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Attempts to invoke the real Windows notification-area icon for `app` via UI Automation.
+pub fn invoke_uia(app: &TrayApp) -> bool {
+    let want_id = app.uia_id.trim().to_lowercase();
+    let want_name = app.name.trim().to_lowercase();
+    let want_stem = app.exe.trim_end_matches(".exe").to_lowercase();
+    let matcher = |name: &str, aid: &str| {
+        if !want_id.is_empty() && aid.trim().to_lowercase() == want_id {
+            return true;
+        }
+        let n = name.trim().to_lowercase();
+        if n.is_empty() {
+            return false;
+        }
+        let a = aid.to_lowercase();
+        let is_tray_item = a.contains("notifyicon") || a.contains("systemtray") || a.is_empty();
+        if !is_tray_item {
+            return false;
+        }
+        (!want_name.is_empty()
+            && (n == want_name || n.contains(&want_name) || want_name.contains(&n)))
+            || (want_stem.len() >= 3 && n.contains(&want_stem))
+    };
+    let mut windows = Vec::new();
+    if let Some(ov) = overflow_window() {
+        windows.push(ov);
+    }
+    if let Some(tb) = crate::shell::taskbar::real_tray() {
+        windows.push(tb);
+    }
+    for hwnd in windows {
+        if uia_invoke_in_window(hwnd, &matcher) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `(wParam, lParam)` of one tray callback message. NOTIFYICON_VERSION_4 packs
+/// the screen anchor into wParam and the event plus icon id into lParam.
+fn click_params(version: u32, uid: u32, anchor: (i32, i32), event: u32) -> (usize, isize) {
+    if version >= 4 {
+        let wp = (anchor.0 as u16 as usize) | ((anchor.1 as u16 as usize) << 16);
+        let lp = (event & 0xFFFF) | ((uid & 0xFFFF) << 16);
+        (wp, lp as isize)
+    } else {
+        (uid as usize, event as isize)
+    }
+}
+
+/// Sends the mouse events of a click to the app that owns the icon, exactly
+/// as Explorer would, so the app shows its own window or menu. Returns false
+/// when the icon has no known owner window (it came from UI Automation).
+pub fn send_click(app: &TrayApp, right: bool, anchor: (i32, i32)) -> bool {
+    if app.hwnd == 0 || app.callback == 0 {
+        return false;
+    }
+    let hwnd = HWND(app.hwnd as *mut _);
+    unsafe {
+        let pid = crate::process::pid_of_window(app.hwnd);
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+    let v4 = app.version >= 4;
+    let events: &[u32] = match (right, v4) {
+        (false, false) => &[WM_LBUTTONDOWN, WM_LBUTTONUP],
+        (false, true) => &[WM_LBUTTONDOWN, WM_LBUTTONUP, 0x400],
+        (true, false) => &[WM_RBUTTONDOWN, WM_RBUTTONUP],
+        (true, true) => &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
+    };
+    let mut sent = true;
+    for (i, &event) in events.iter().enumerate() {
+        let (wp, lp) = click_params(app.version, app.uid, anchor, event);
+        // Fails across UIPI (elevated owner); the caller then falls back.
+        let ok = unsafe { PostMessageW(Some(hwnd), app.callback, WPARAM(wp), LPARAM(lp)) }.is_ok();
+        if i == 0 {
+            sent = ok;
+        }
+    }
+    sent
 }
 
 pub fn running_input_app() -> Option<TrayApp> {
@@ -415,6 +825,7 @@ pub fn running_input_app() -> Option<TrayApp> {
         exe,
         path,
         pids: vec![pid],
+        ..Default::default()
     })
 }
 
@@ -475,14 +886,19 @@ pub fn accessible_input_mode(app: &TrayApp, parse: impl Fn(&str) -> Option<char>
         let condition = client
             .CreatePropertyCondition(UIA_ControlTypePropertyId, &UIA_ButtonControlTypeId.0.into())
             .ok()?;
+        let mut windows = Vec::new();
+        if let Some(tb) = crate::shell::taskbar::real_tray() {
+            windows.push(tb);
+        }
         for class in [
-            w!("Shell_TrayWnd"),
             w!("NotifyIconOverflowWindow"),
             w!("TopLevelWindowForOverflowXamlIsland"),
         ] {
-            let Ok(window) = FindWindowW(class, PCWSTR::null()) else {
-                continue;
-            };
+            if let Ok(window) = FindWindowW(class, PCWSTR::null()) {
+                windows.push(window);
+            }
+        }
+        for window in windows {
             let mut roots = Vec::new();
             // When Explorer's taskbar is parked, its top-level automation
             // node is empty. The XAML input site's tree remains callable.
@@ -564,6 +980,17 @@ fn evkey_tray_click(app: &TrayApp, event: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_params_encode_v4_and_legacy() {
+        assert_eq!(
+            click_params(4, 7, (100, 30), 0x0202),
+            (100 | (30 << 16), 0x0202 | (7 << 16))
+        );
+        // Negative screen coordinates (monitor left of primary) keep 16 bits.
+        assert_eq!(click_params(4, 1, (-1, 0), 0x7B).0, 0xFFFF);
+        assert_eq!(click_params(0, 7, (100, 30), 0x0202), (7, 0x0202));
+    }
 
     #[test]
     fn rot13_round_trips_paths() {

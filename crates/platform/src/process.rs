@@ -1,11 +1,23 @@
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, HWND, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, IsProcessCritical, OpenProcess, QueryFullProcessImageNameW,
     TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+pub fn pid_of_window(hwnd: isize) -> u32 {
+    if hwnd == 0 {
+        return 0;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
+    }
+    pid
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WaitOutcome {

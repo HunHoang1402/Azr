@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_SETSTATE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetWindowRect, GetWindowThreadProcessId,
+    EnumWindows, FindWindowExW, GetClassNameW, GetWindowRect, GetWindowThreadProcessId,
     IsWindowVisible, SetWindowPos, ShowWindow, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINEVENT_OUTOFCONTEXT,
 };
@@ -44,7 +44,26 @@ fn class_of(hwnd: HWND) -> String {
 }
 
 fn primary() -> Option<HWND> {
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), None).ok() }
+    real_tray()
+}
+
+/// Explorer's `Shell_TrayWnd`, skipping the stand-in window that Azr's tray
+/// listener registers under the same class name.
+pub fn real_tray() -> Option<HWND> {
+    let own = std::process::id();
+    let mut after: Option<HWND> = None;
+    loop {
+        let h = unsafe { FindWindowExW(None, after, w!("Shell_TrayWnd"), None) }.ok()?;
+        if h.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid != own {
+            return Some(h);
+        }
+        after = Some(h);
+    }
 }
 
 fn secondaries() -> Vec<HWND> {

@@ -32,6 +32,7 @@ const WM_TEST_NET: u32 = WM_APP + 75;
 const WM_INPUT_UTILITY: u32 = WM_APP + 79;
 const WM_INPUT_SWITCH: u32 = WM_APP + 78;
 const WM_POKE: u32 = WM_APP + 77;
+const WM_TRAYCHG: u32 = WM_APP + 80;
 const T_CLOCK: usize = 1;
 const T_STATUS: usize = 2;
 const T_POWER: usize = 15;
@@ -161,6 +162,24 @@ fn mt(key: &'static str) -> String {
     t.strip_prefix("Menu:").unwrap_or(t).to_string()
 }
 
+fn tray_icon_key(app: &azr_platform::tray::TrayApp) -> String {
+    if app.hicon != 0 {
+        format!("hicon:{:x}|{}", app.hicon, app.path)
+    } else {
+        app.path.clone()
+    }
+}
+
+fn load_tray_icon(app: &azr_platform::tray::TrayApp) -> Option<Bitmap> {
+    let own = (app.hicon != 0)
+        .then(|| azr_platform::icons::from_hicon(app.hicon, 24))
+        .flatten();
+    match own {
+        Some(b) if !azr_platform::icons::is_monochrome(&b) => Some(b),
+        own => azr_platform::icons::load(&app.path, 24).or(own),
+    }
+}
+
 fn compact_tray_label(name: &str) -> String {
     const MAX_CHARS: usize = 26;
     let mut chars = name.chars();
@@ -248,7 +267,15 @@ pub fn refresh_battery() {
 
 fn apply_prefs() {
     sync_autohide_timer();
-    let want = prefs::get().menubar;
+    let s = prefs::get();
+    if s.menubar && s.menubar_tray {
+        CTL.with(|c| {
+            if let Some(ctl) = c.borrow().as_ref() {
+                azr_platform::traylisten::start(ctl.hwnd.0 as isize, WM_TRAYCHG);
+            }
+        });
+    }
+    let want = s.menubar;
     let have = BAR.with(|c| c.borrow().is_some());
     if want && !have {
         let comp = CTL.with(|c| c.borrow().as_ref().map(|c| c.comp.clone()));
@@ -533,6 +560,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_bar(|b| b.autohide_tick());
             LRESULT(0)
         }
+        WM_TRAYCHG => LRESULT(0),
         WM_TIMER if wp.0 == T_AUTOHIDE => {
             with_bar(|b| b.autohide_tick());
             LRESULT(0)
@@ -1892,8 +1920,8 @@ impl Bar {
             self.tray_list = crate::trayapps::list();
             for app in &self.tray_list {
                 self.tray_icons
-                    .entry(app.path.clone())
-                    .or_insert_with(|| azr_platform::icons::load(&app.path, 24));
+                    .entry(tray_icon_key(app))
+                    .or_insert_with(|| load_tray_icon(app));
             }
         }
         let items = self.menu_items(id);
@@ -2137,7 +2165,11 @@ impl Bar {
                     items.push(Item::action(0, &prefs::tr("No tray apps"), false));
                 } else {
                     for (i, app) in self.tray_list.iter().enumerate() {
-                        let icon = self.tray_icons.get(&app.path).cloned().flatten();
+                        let icon = self
+                            .tray_icons
+                            .get(&tray_icon_key(app))
+                            .cloned()
+                            .flatten();
                         let mut item =
                             Item::action(TRAY_CMD + i, &compact_tray_label(&app.name), true)
                                 .with_right_action(TRAY_CONTEXT + i);
@@ -2155,12 +2187,25 @@ impl Bar {
         }
     }
 
+    fn tray_anchor(&self) -> (i32, i32) {
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_ok() {
+            (p.x, p.y)
+        } else {
+            (self.popup.rect.0 + self.popup.rect.2, self.popup.rect.1 + self.h)
+        }
+    }
+
     fn show_tray_context(&mut self, index: usize) {
         let Some(app) = self.tray_list.get(index) else {
             return;
         };
         let app_name = compact_tray_label(&app.name);
-        let icon = self.tray_icons.get(&app.path).cloned().flatten();
+        let icon = self
+            .tray_icons
+            .get(&tray_icon_key(app))
+            .cloned()
+            .flatten();
         let title = Item::heading(&app_name);
         let title = if let Some(icon) = icon {
             title.with_icon(Some(icon))
@@ -2245,7 +2290,7 @@ impl Bar {
         if matches!(cmd, TRAY_CONTEXT_OPEN | TRAY_CONTEXT_CLOSE) {
             if let Some(app) = tray_context.and_then(|i| self.tray_list.get(i)) {
                 if cmd == TRAY_CONTEXT_OPEN {
-                    crate::trayapps::open(app);
+                    crate::trayapps::open(app, self.tray_anchor());
                 } else if let Some(hwnd) = crate::trayapps::close_window(app) {
                     focus::request_close(hwnd);
                 }
@@ -2254,7 +2299,7 @@ impl Bar {
         }
         if (TRAY_CMD..TRAY_CMD + 256).contains(&cmd) {
             if let Some(app) = self.tray_list.get(cmd - TRAY_CMD) {
-                crate::trayapps::open(app);
+                crate::trayapps::open(app, self.tray_anchor());
             }
             return;
         }
