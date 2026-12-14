@@ -54,7 +54,6 @@ pub struct View {
     ay: SpringScalarNaturalMotionAnimation,
     ox: SpringScalarNaturalMotionAnimation,
     dox: SpringScalarNaturalMotionAnimation,
-    bounce: SpringScalarNaturalMotionAnimation,
 }
 
 impl View {
@@ -87,7 +86,6 @@ impl View {
             ay: spring(comp, 0.72, 80)?,
             ox: spring(comp, 0.75, 80)?,
             dox: spring(comp, 0.75, 80)?,
-            bounce: spring(comp, 0.45, 90)?,
         })
     }
 
@@ -273,12 +271,30 @@ impl View {
         Ok(())
     }
 
+    /// Launch hop: rise and fall smoothly, then a smaller second hop (~0.7 s).
     pub fn bounce(&self, rest_y: f32) -> Result<()> {
-        self.bounce
-            .SetInitialValue(&f32_ref(rest_y - self.icon_px * 0.45)?)?;
-        self.bounce.SetFinalValue(&f32_ref(rest_y)?)?;
-        self.node
-            .StartAnimation(&HSTRING::from("Offset.Y"), &self.bounce)?;
+        let comp = self.node.Compositor()?;
+        let up = comp.CreateCubicBezierEasingFunction(
+            Vector2 { X: 0.2, Y: 0.6 },
+            Vector2 { X: 0.4, Y: 1.0 },
+        )?;
+        let down = comp.CreateCubicBezierEasingFunction(
+            Vector2 { X: 0.6, Y: 0.0 },
+            Vector2 { X: 0.8, Y: 0.4 },
+        )?;
+        let h = self.icon_px * 0.45;
+        let a = comp.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(0.0, rest_y)?;
+        for (t, v, e) in [
+            (0.3, rest_y - h, &up),
+            (0.6, rest_y, &down),
+            (0.8, rest_y - h * 0.35, &up),
+            (1.0, rest_y, &down),
+        ] {
+            a.InsertKeyFrameWithEasingFunction(t, v, e)?;
+        }
+        a.SetDuration(ms(700))?;
+        self.node.StartAnimation(&HSTRING::from("Offset.Y"), &a)?;
         Ok(())
     }
 }

@@ -1839,7 +1839,9 @@ impl Dock {
                 } else {
                     crate::spotlight::open_app(&it.path);
                     if let Some(v) = self.views.get(idx) {
-                        let _ = v.bounce(self.icon_y);
+                        if let Err(e) = v.bounce(self.icon_y) {
+                            log::line("dock", &format!("bounce failed: {e}"));
+                        }
                     }
                     log::line("dock", &format!("luncurkan {}", it.path));
                 }
