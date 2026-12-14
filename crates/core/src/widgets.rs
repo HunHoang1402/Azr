@@ -7,6 +7,8 @@ pub enum Kind {
     Digital,
     Battery,
     System,
+    Notes,
+    NotesWide,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,14 +17,16 @@ pub enum Category {
     Calendar,
     Battery,
     System,
+    Notes,
 }
 
 impl Category {
-    pub const ALL: [Category; 4] = [
+    pub const ALL: [Category; 5] = [
         Category::Clock,
         Category::Calendar,
         Category::Battery,
         Category::System,
+        Category::Notes,
     ];
 
     pub fn title(self) -> &'static str {
@@ -31,12 +35,13 @@ impl Category {
             Category::Calendar => "Calendar",
             Category::Battery => "Battery",
             Category::System => "System",
+            Category::Notes => "Notes",
         }
     }
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 9] = [
         Kind::Clock,
         Kind::WorldClock,
         Kind::Digital,
@@ -44,6 +49,8 @@ impl Kind {
         Kind::Month,
         Kind::Battery,
         Kind::System,
+        Kind::Notes,
+        Kind::NotesWide,
     ];
 
     pub fn key(self) -> &'static str {
@@ -55,6 +62,8 @@ impl Kind {
             Kind::Digital => "digital",
             Kind::Battery => "battery",
             Kind::System => "system",
+            Kind::Notes => "notes",
+            Kind::NotesWide => "notes_wide",
         }
     }
 
@@ -64,7 +73,7 @@ impl Kind {
 
     pub fn cells(self) -> (u32, u32) {
         match self {
-            Kind::WorldClock => (2, 1),
+            Kind::WorldClock | Kind::NotesWide => (2, 1),
             _ => (1, 1),
         }
     }
@@ -75,6 +84,7 @@ impl Kind {
             Kind::Calendar | Kind::Month => Category::Calendar,
             Kind::Battery => Category::Battery,
             Kind::System => Category::System,
+            Kind::Notes | Kind::NotesWide => Category::Notes,
         }
     }
 
@@ -87,6 +97,8 @@ impl Kind {
             Kind::Digital => "Digital Clock",
             Kind::Battery => "Status",
             Kind::System => "System Monitor",
+            Kind::Notes => "Notes",
+            Kind::NotesWide => "Notes Wide",
         }
     }
 
@@ -99,6 +111,7 @@ impl Kind {
             Kind::Digital => "See the time and date in digits.",
             Kind::Battery => "See your device's battery status.",
             Kind::System => "See CPU and memory usage.",
+            Kind::Notes | Kind::NotesWide => "Keep a note or checklist on the desktop.",
         }
     }
 

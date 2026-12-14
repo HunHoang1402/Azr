@@ -13,6 +13,7 @@ pub mod menubar;
 pub mod mission;
 pub mod netlist;
 pub mod notch;
+pub mod notes;
 pub mod preview;
 pub mod qr;
 pub mod search;

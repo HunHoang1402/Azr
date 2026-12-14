@@ -324,6 +324,12 @@ const VI: &[(&str, &str)] = &[
     ("Month", "Tháng"),
     ("Digital Clock", "Đồng hồ số"),
     ("System Monitor", "Theo dõi hệ thống"),
+    ("Notes", "Ghi chú"),
+    ("Notes Wide", "Ghi chú rộng"),
+    (
+        "Keep a note or checklist on the desktop.",
+        "Ghi chú hoặc danh sách việc trên màn hình nền.",
+    ),
     ("See the current time.", "Xem giờ hiện tại."),
     (
         "See the time in other cities.",

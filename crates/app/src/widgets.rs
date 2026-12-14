@@ -148,6 +148,48 @@ fn list_file() -> std::path::PathBuf {
     paths::config_dir().join("widgets.txt")
 }
 
+const NOTES_TOP: f32 = 42.0;
+const NOTES_ROW: f32 = 22.0;
+const NOTES_PAD: f32 = 16.0;
+const NOTES_BOX: f32 = 15.0;
+
+fn notes_path() -> std::path::PathBuf {
+    paths::config_dir().join("notes.txt")
+}
+
+fn notes_read() -> String {
+    std::fs::read_to_string(notes_path()).unwrap_or_else(|_| azr_core::notes::SAMPLE.to_string())
+}
+
+/// Changes whenever the file is saved, so the tick loop repaints.
+fn notes_sig() -> String {
+    match std::fs::metadata(notes_path()) {
+        Ok(m) => format!("{:?}-{}", m.modified().ok(), m.len()),
+        Err(_) => "none".into(),
+    }
+}
+
+fn notes_rows_fit(h: f32, d: f32) -> usize {
+    ((h - (NOTES_TOP + 8.0) * d) / (NOTES_ROW * d)).max(0.0) as usize
+}
+
+/// Cut `s` with an ellipsis so it fits `max` pixels.
+fn notes_fit(s: &str, px: i32, weight: i32, max: f32) -> String {
+    let st = Style { px, weight };
+    if measure(s, &st).0 as f32 <= max {
+        return s.to_string();
+    }
+    let mut chars: Vec<char> = s.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let t: String = chars.iter().collect::<String>() + "\u{2026}";
+        if measure(&t, &st).0 as f32 <= max {
+            return t;
+        }
+    }
+    "\u{2026}".into()
+}
+
 fn col(rgb: [u8; 3], a: u8) -> Color {
     Color {
         A: a,
@@ -646,6 +688,7 @@ impl Mgr {
             Kind::Digital => format!("{}{}{}", n.day, n.hour, n.minute),
             Kind::Battery => format!("{:?}", sys::battery()),
             Kind::System => format!("{}-{}", self.cpu, self.ram),
+            Kind::Notes | Kind::NotesWide => notes_sig(),
         }
     }
 
@@ -1210,8 +1253,94 @@ impl Mgr {
                     let _ = self.rr(p, (bar.0, bar.1, fw, bar.3), 4.0 * d, col(*c, 255));
                 }
             }
+            Kind::Notes | Kind::NotesWide => self.draw_notes(p, w, h, fg),
         }
         hands
+    }
+
+    fn draw_notes(&mut self, p: &ContainerVisual, w: f32, h: f32, fg: [u8; 3]) {
+        let d = self.dpi;
+        self.text(
+            p,
+            &prefs::tr("Notes"),
+            13.0 * d,
+            700,
+            ORANGE,
+            NOTES_PAD * d,
+            14.0 * d,
+            0,
+            1.0,
+        );
+        let px = (12.5 * d).round() as i32;
+        for (k, line) in azr_core::notes::lines(&notes_read())
+            .iter()
+            .take(notes_rows_fit(h, d))
+            .enumerate()
+        {
+            let y = (NOTES_TOP + k as f32 * NOTES_ROW) * d;
+            let mut x = NOTES_PAD * d;
+            let mut op = 0.9;
+            if let Some(done) = line.check {
+                let b = NOTES_BOX * d;
+                let r = (x, y + 1.0 * d, b, b);
+                if done {
+                    let _ = self.rr(p, r, b / 2.0, col(ORANGE, 255));
+                    self.glyph(
+                        p,
+                        "\u{E73E}",
+                        9.0 * d,
+                        [255, 255, 255],
+                        x + b / 2.0,
+                        y + 1.0 * d + b / 2.0,
+                        1.0,
+                    );
+                    op = 0.45;
+                } else {
+                    let _ = self.rr(p, r, b / 2.0, col(fg, 70));
+                    let _ = self.rr(
+                        p,
+                        (x + 1.5 * d, y + 2.5 * d, b - 3.0 * d, b - 3.0 * d),
+                        (b - 3.0 * d) / 2.0,
+                        palette(Kind::Notes).0.unwrap_or(col(fg, 0)),
+                    );
+                }
+                x += b + 7.0 * d;
+            }
+            let t = notes_fit(&line.text, px, 500, w - x - NOTES_PAD * d);
+            self.text(p, &t, 12.5 * d, 500, fg, x, y, 0, op);
+        }
+    }
+
+    /// Click at widget-local (x, y). Ticks a checkbox, or opens the file in Notepad.
+    fn notes_click(&mut self, i: usize, x: f32, y: f32) {
+        let d = self.dpi;
+        let h = self.list[i].size.1;
+        let text = notes_read();
+        let row = ((y - NOTES_TOP * d) / (NOTES_ROW * d)).floor();
+        let in_box =
+            x >= (NOTES_PAD - 4.0) * d && x <= (NOTES_PAD + NOTES_BOX + 4.0) * d && row >= 0.0;
+        if in_box && (row as usize) < notes_rows_fit(h, d) {
+            if let Some(line) = azr_core::notes::lines(&text).get(row as usize) {
+                if let Some(new) = azr_core::notes::toggle(&text, line.src) {
+                    if let Err(e) = std::fs::write(notes_path(), new) {
+                        log::line("widgets", &format!("notes write failed: {e}"));
+                    }
+                    log::line("widgets", &format!("notes toggle line {}", line.src));
+                    for j in 0..self.list.len() {
+                        if matches!(self.list[j].kind, Kind::Notes | Kind::NotesWide) {
+                            self.paint(j);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        let f = notes_path();
+        if !f.exists() {
+            let _ = std::fs::write(&f, azr_core::notes::SAMPLE);
+        }
+        log::line("widgets", "notes open");
+        let _ = std::process::Command::new("notepad.exe").arg(&f).spawn();
     }
 
     fn face(
@@ -1659,6 +1788,7 @@ impl Mgr {
             Kind::Calendar | Kind::Month => launch::open("ms-actioncenter:"),
             Kind::Battery => launch::open("ms-settings:batterysaver"),
             Kind::System => launch::task_manager(),
+            Kind::Notes | Kind::NotesWide => {}
         }
     }
 
@@ -1858,6 +1988,7 @@ impl Mgr {
                 Category::Calendar => ("\u{E787}", RED),
                 Category::Battery => ("\u{E83F}", GREEN),
                 Category::System => ("\u{E950}", BLUE),
+                Category::Notes => ("\u{E70B}", ORANGE),
             };
             entries.push((Some(c), c.title(), gl, cc));
         }
@@ -2227,7 +2358,13 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     m.drop_at(dg.idx);
                 } else if !m.edit {
                     if let Some(w) = m.list.get(dg.idx) {
-                        Mgr::open_app(w.kind);
+                        if matches!(w.kind, Kind::Notes | Kind::NotesWide) {
+                            let (x, y) = xy(lp);
+                            let mg = MARGIN * m.dpi;
+                            m.notes_click(dg.idx, x - mg, y - mg);
+                        } else {
+                            Mgr::open_app(w.kind);
+                        }
                     }
                 }
             });
