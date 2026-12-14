@@ -23,6 +23,11 @@ impl Lang {
 const VI: &[(&str, &str)] = &[
     ("Ring", "Vòng tròn"),
     ("+{n} more", "+{n} dòng nữa"),
+    ("Add Todo", "Thêm việc cần làm"),
+    ("Add Note", "Thêm ghi chú"),
+    ("Save to Notes widget", "Lưu vào tiện ích Ghi chú"),
+    ("Open Notes", "Mở ghi chú"),
+    ("Clear Completed Notes", "Xóa ghi chú đã hoàn thành"),
     ("Your image", "Ảnh của bạn"),
     ("Replace image", "Đổi ảnh"),
     ("Remove image", "Gỡ ảnh"),

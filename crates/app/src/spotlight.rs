@@ -84,6 +84,7 @@ enum Filter {
 enum RKind {
     App,
     Calc,
+    NoteCapture(bool),
     Web,
     Action(usize),
     File,
@@ -139,6 +140,7 @@ enum Run {
     App(String, bool),
     Open(String),
     Action(&'static str),
+    NoteCapture(bool, String),
     Copy(String),
     Admin(String),
     Reveal(String),
@@ -379,6 +381,8 @@ fn action_glyph(id: &str) -> (&'static str, [u8; 3]) {
         "calc" => ("\u{E8EF}", [255, 149, 0]),
         "taskmgr" => ("\u{E9D9}", [99, 99, 108]),
         "settings" => ("\u{E713}", [142, 142, 147]),
+        "open-notes" => ("\u{E70B}", [255, 159, 10]),
+        "clear-done-notes" => ("\u{E73E}", [255, 159, 10]),
         _ => ("\u{E74D}", [255, 69, 58]),
     }
 }
@@ -1053,6 +1057,17 @@ impl Spot {
                         })
                     })
                     .flatten();
+                if f.is_none() {
+                    if let Some((is_todo, body)) = azr_core::notes::parse_quick_capture(&q) {
+                        let prefix = prefs::tr(if is_todo { "Add Todo" } else { "Add Note" });
+                        self.rows.push(Row {
+                            kind: RKind::NoteCapture(is_todo),
+                            title: format!("{prefix}: {body}"),
+                            sub: prefs::tr("Save to Notes widget").to_string(),
+                            path: body.to_string(),
+                        });
+                    }
+                }
                 if let Some(i) = exact_action {
                     self.rows.push(self.action_row(i));
                 }
@@ -2566,6 +2581,21 @@ impl Spot {
                     );
                     self.glyph(area, "\u{E8EF}", icx, icy, 17.0 * d, [255, 255, 255], 1.0);
                 }
+                RKind::NoteCapture(is_todo) => {
+                    self.rect(
+                        area,
+                        (icx - ic / 2.0, icy - ic / 2.0, ic, ic),
+                        8.0 * d,
+                        Color {
+                            A: 255,
+                            R: 255,
+                            G: 159,
+                            B: 10,
+                        },
+                    );
+                    let glyph = if *is_todo { "\u{E73E}" } else { "\u{E70B}" };
+                    self.glyph(area, glyph, icx, icy, 17.0 * d, [255, 255, 255], 1.0);
+                }
                 RKind::Web => {
                     self.rect(
                         area,
@@ -2855,6 +2885,7 @@ impl Spot {
             RKind::App => Run::App(r.path, !self.query.trim().is_empty()),
             RKind::Web | RKind::File => Run::Open(r.path),
             RKind::Calc => Run::Nothing,
+            RKind::NoteCapture(is_todo) => Run::NoteCapture(is_todo, r.path),
             RKind::Action(i) => Run::Action(ACTIONS[i].id),
             RKind::Clip => Run::Copy(r.path),
         }
@@ -2983,7 +3014,68 @@ fn run_action(id: &str) {
         "taskmgr" => launch::task_manager(),
         "settings" => launch::open("ms-settings:"),
         "clearclip" => clipboard::clear(),
+        "open-notes" => open_notes_file(),
+        "clear-done-notes" => clear_done_notes(),
         _ => {}
+    }
+}
+
+fn notes_file() -> std::path::PathBuf {
+    paths::config_dir().join("notes.txt")
+}
+
+fn capture_note(is_todo: bool, body: &str) {
+    let path = notes_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let updated = if is_todo {
+        azr_core::notes::append_todo(&existing, body)
+    } else {
+        azr_core::notes::append_note(&existing, body)
+    };
+    match std::fs::write(&path, updated) {
+        Ok(()) => {
+            log::line(
+                "spotlight",
+                if is_todo {
+                    "Captured quick todo to notes.txt"
+                } else {
+                    "Captured quick note to notes.txt"
+                },
+            );
+            crate::widgets::refresh_notes();
+        }
+        Err(e) => log::line("spotlight", &format!("Failed to write notes.txt: {e}")),
+    }
+}
+
+fn open_notes_file() {
+    let path = notes_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if !path.exists() {
+        let _ = std::fs::write(&path, azr_core::notes::SAMPLE);
+    }
+    let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+}
+
+fn clear_done_notes() {
+    let path = notes_file();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Some(updated) = azr_core::notes::clear_done(&text) else {
+        return;
+    };
+    match std::fs::write(&path, updated) {
+        Ok(()) => {
+            log::line("spotlight", "Cleared completed items from notes.txt");
+            crate::widgets::refresh_notes();
+        }
+        Err(e) => log::line("spotlight", &format!("Failed to clear done notes: {e}")),
     }
 }
 
@@ -3056,6 +3148,7 @@ fn perform(r: Run) {
         Run::Open(p) => launch::open(&p),
         Run::App(p, from_search) => open_app_with_usage(&p, from_search),
         Run::Action(id) => run_action(id),
+        Run::NoteCapture(is_todo, body) => capture_note(is_todo, &body),
         Run::Admin(path) => launch::run_as_administrator(&path),
         Run::Reveal(path) => launch::run("explorer.exe", &format!(r#"/select,"{path}""#)),
         Run::Properties(path) => launch::file_properties(&path),

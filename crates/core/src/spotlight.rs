@@ -127,6 +127,18 @@ pub const ACTIONS: &[ActionDef] = &[
         app: "Azr",
         default_key: "",
     },
+    ActionDef {
+        id: "open-notes",
+        title: "Open Notes",
+        app: "Notes",
+        default_key: "on",
+    },
+    ActionDef {
+        id: "clear-done-notes",
+        title: "Clear Completed Notes",
+        app: "Notes",
+        default_key: "",
+    },
 ];
 
 pub fn parse_quick_keys(text: &str) -> HashMap<String, String> {
@@ -234,5 +246,28 @@ mod tests {
         assert_eq!(key_of(b, &user), "nn");
         let t = |a: &ActionDef| crate::i18n::tr(crate::i18n::Lang::Vi, a.title).to_string();
         assert_eq!(ACTIONS[rank_actions("xx", &user, &t)[0]].id, "lock");
+    }
+
+    #[test]
+    fn notes_actions_are_searchable_in_en_and_vi() {
+        let user = HashMap::new();
+        let en = |a: &ActionDef| crate::i18n::tr(crate::i18n::Lang::En, a.title).to_string();
+        let vi = |a: &ActionDef| crate::i18n::tr(crate::i18n::Lang::Vi, a.title).to_string();
+        assert_eq!(ACTIONS[rank_actions("on", &user, &en)[0]].id, "open-notes");
+        assert!(
+            rank_actions("clear completed", &user, &en)
+                .iter()
+                .any(|i| ACTIONS[*i].id == "clear-done-notes")
+        );
+        assert!(
+            rank_actions("mở ghi chú", &user, &vi)
+                .iter()
+                .any(|i| ACTIONS[*i].id == "open-notes")
+        );
+        assert!(
+            rank_actions("đã hoàn thành", &user, &vi)
+                .iter()
+                .any(|i| ACTIONS[*i].id == "clear-done-notes")
+        );
     }
 }
