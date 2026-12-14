@@ -22,6 +22,7 @@ impl Lang {
 
 const VI: &[(&str, &str)] = &[
     ("Ring", "Vòng tròn"),
+    ("+{n} more", "+{n} dòng nữa"),
     ("Your image", "Ảnh của bạn"),
     ("Replace image", "Đổi ảnh"),
     ("Remove image", "Gỡ ảnh"),

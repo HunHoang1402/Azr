@@ -400,6 +400,10 @@ pub fn open_gallery() {
     with(|m| m.open_gallery());
 }
 
+pub fn refresh_notes() {
+    with(|m| m.refresh_notes());
+}
+
 pub fn set_control_center_area(area: Option<RECT>) {
     with(|m| {
         m.control_center_area = area;
@@ -1260,6 +1264,7 @@ impl Mgr {
 
     fn draw_notes(&mut self, p: &ContainerVisual, w: f32, h: f32, fg: [u8; 3]) {
         let d = self.dpi;
+        let text = notes_read();
         self.text(
             p,
             &prefs::tr("Notes"),
@@ -1271,12 +1276,32 @@ impl Mgr {
             0,
             1.0,
         );
+        let (done, total) = azr_core::notes::progress(&text);
+        if total > 0 {
+            let label = format!("{done}/{total}");
+            let (color, op) = if done == total {
+                (ORANGE, 1.0)
+            } else {
+                (fg, 0.55)
+            };
+            self.text(
+                p,
+                &label,
+                11.5 * d,
+                600,
+                color,
+                w - NOTES_PAD * d,
+                15.0 * d,
+                2,
+                op,
+            );
+        }
+        let all_lines = azr_core::notes::lines(&text);
+        let max_rows = notes_rows_fit(h, d);
+        let overflow = all_lines.len() > max_rows && max_rows > 0;
+        let visible = if overflow { max_rows - 1 } else { max_rows };
         let px = (12.5 * d).round() as i32;
-        for (k, line) in azr_core::notes::lines(&notes_read())
-            .iter()
-            .take(notes_rows_fit(h, d))
-            .enumerate()
-        {
+        for (k, line) in all_lines.iter().take(visible).enumerate() {
             let y = (NOTES_TOP + k as f32 * NOTES_ROW) * d;
             let mut x = NOTES_PAD * d;
             let mut op = 0.9;
@@ -1309,6 +1334,20 @@ impl Mgr {
             let t = notes_fit(&line.text, px, 500, w - x - NOTES_PAD * d);
             self.text(p, &t, 12.5 * d, 500, fg, x, y, 0, op);
         }
+        if overflow {
+            let hidden = all_lines.len() - visible;
+            let more = prefs::tr("+{n} more").replace("{n}", &hidden.to_string());
+            let y = (NOTES_TOP + visible as f32 * NOTES_ROW) * d;
+            self.text(p, &more, 11.5 * d, 500, fg, NOTES_PAD * d, y, 0, 0.5);
+        }
+    }
+
+    fn refresh_notes(&mut self) {
+        for j in 0..self.list.len() {
+            if matches!(self.list[j].kind, Kind::Notes | Kind::NotesWide) {
+                self.paint(j);
+            }
+        }
     }
 
     /// Click at widget-local (x, y). Ticks a checkbox, or opens the file in Notepad.
@@ -1316,21 +1355,24 @@ impl Mgr {
         let d = self.dpi;
         let h = self.list[i].size.1;
         let text = notes_read();
+        let all_lines = azr_core::notes::lines(&text);
+        let max_rows = notes_rows_fit(h, d);
+        let clickable = if all_lines.len() > max_rows && max_rows > 0 {
+            max_rows - 1
+        } else {
+            max_rows
+        };
         let row = ((y - NOTES_TOP * d) / (NOTES_ROW * d)).floor();
         let in_box =
             x >= (NOTES_PAD - 4.0) * d && x <= (NOTES_PAD + NOTES_BOX + 4.0) * d && row >= 0.0;
-        if in_box && (row as usize) < notes_rows_fit(h, d) {
-            if let Some(line) = azr_core::notes::lines(&text).get(row as usize) {
+        if in_box && (row as usize) < clickable {
+            if let Some(line) = all_lines.get(row as usize) {
                 if let Some(new) = azr_core::notes::toggle(&text, line.src) {
                     if let Err(e) = std::fs::write(notes_path(), new) {
                         log::line("widgets", &format!("notes write failed: {e}"));
                     }
                     log::line("widgets", &format!("notes toggle line {}", line.src));
-                    for j in 0..self.list.len() {
-                        if matches!(self.list[j].kind, Kind::Notes | Kind::NotesWide) {
-                            self.paint(j);
-                        }
-                    }
+                    self.refresh_notes();
                     return;
                 }
             }
