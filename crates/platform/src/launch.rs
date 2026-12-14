@@ -348,8 +348,8 @@ pub fn toggle_start(was_open_at_press: bool) {
     if is_start_open() {
         tap(VK_ESCAPE);
     } else if !was_open_at_press {
-        unsafe {
-            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+        if let Some(tray) = crate::shell::taskbar::real_tray() {
+            unsafe {
                 let _ = PostMessageW(
                     Some(tray),
                     WM_SYSCOMMAND,

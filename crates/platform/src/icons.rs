@@ -180,14 +180,19 @@ pub fn from_hicon(handle: u32, px: i32) -> Option<Bitmap> {
         let _ = DeleteObject(HGDIOBJ(ii.hbmColor.0));
         let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0));
         let (w, h, mut buf) = color?;
-        if buf.chunks_exact(4).all(|p| p[3] == 0) {
+        if buf.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
             // Legacy icon without alpha: opaque where the AND mask is black.
             let m = mask.filter(|(mw, mh, _)| *mw == w && *mh >= h);
-            for (i, p) in buf.chunks_exact_mut(4).enumerate() {
+            for (i, p) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 p[3] = match &m {
                     Some((_, _, mb)) if mb[i * 4] != 0 => 0,
                     _ => 255,
                 };
+                if p[3] == 0 {
+                    p[0] = 0;
+                    p[1] = 0;
+                    p[2] = 0;
+                }
             }
         }
         Some(fit(Bitmap { w, h, bgra: buf }, px.max(1) as u32))
@@ -198,7 +203,9 @@ pub fn from_hicon(handle: u32, px: i32) -> Option<Bitmap> {
 /// a dark or light taskbar), i.e. the picture carries no brand colour.
 pub fn is_monochrome(b: &Bitmap) -> bool {
     b.bgra
-        .chunks(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[3] > 32)
         .all(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) < 24)
 }

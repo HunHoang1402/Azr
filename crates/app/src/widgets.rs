@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Color;
 use windows::UI::Composition::{
     CompositionDrawingSurface, CompositionObject, CompositionStretch, Compositor, ContainerVisual,
-    SpriteVisual,
+    ShapeVisual, SpriteVisual,
 };
 use windows_core::{Interface, HSTRING};
 use windows_numerics::{Vector2, Vector3};
@@ -179,15 +179,22 @@ fn notes_fit(s: &str, px: i32, weight: i32, max: f32) -> String {
     if measure(s, &st).0 as f32 <= max {
         return s.to_string();
     }
-    let mut chars: Vec<char> = s.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let t: String = chars.iter().collect::<String>() + "\u{2026}";
+    let chars: Vec<char> = s.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len().saturating_sub(1);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut t: String = chars[..mid].iter().collect();
+        t.push('\u{2026}');
         if measure(&t, &st).0 as f32 <= max {
-            return t;
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    "\u{2026}".into()
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('\u{2026}');
+    out
 }
 
 fn col(rgb: [u8; 3], a: u8) -> Color {
@@ -880,6 +887,35 @@ impl Mgr {
         );
     }
 
+    fn ring(&self, p: &ContainerVisual, r: Rect, stroke: f32, c: Color) -> Option<ShapeVisual> {
+        let go = || -> windows_core::Result<ShapeVisual> {
+            let half = stroke / 2.0;
+            let geo = self.comp.CreateEllipseGeometry()?;
+            geo.SetCenter(Vector2 {
+                X: r.2 / 2.0,
+                Y: r.3 / 2.0,
+            })?;
+            geo.SetRadius(Vector2 {
+                X: (r.2 / 2.0 - half).max(0.5),
+                Y: (r.3 / 2.0 - half).max(0.5),
+            })?;
+            let shape = self.comp.CreateSpriteShapeWithGeometry(&geo)?;
+            shape.SetStrokeBrush(&self.comp.CreateColorBrushWithColor(c)?)?;
+            shape.SetStrokeThickness(stroke)?;
+            let v = self.comp.CreateShapeVisual()?;
+            v.SetSize(Vector2 { X: r.2, Y: r.3 })?;
+            v.SetOffset(Vector3 {
+                X: r.0,
+                Y: r.1,
+                Z: 0.0,
+            })?;
+            v.Shapes()?.Append(&shape)?;
+            p.Children()?.InsertAtTop(&v)?;
+            Ok(v)
+        };
+        go().ok()
+    }
+
     fn rr(&self, p: &ContainerVisual, r: Rect, radius: f32, c: Color) -> Option<SpriteVisual> {
         let go = || -> windows_core::Result<SpriteVisual> {
             let v = self.comp.CreateSpriteVisual()?;
@@ -1267,7 +1303,7 @@ impl Mgr {
         let text = notes_read();
         self.text(
             p,
-            &prefs::tr("Notes"),
+            prefs::tr("Notes"),
             13.0 * d,
             700,
             ORANGE,
@@ -1321,13 +1357,7 @@ impl Mgr {
                     );
                     op = 0.45;
                 } else {
-                    let _ = self.rr(p, r, b / 2.0, col(fg, 70));
-                    let _ = self.rr(
-                        p,
-                        (x + 1.5 * d, y + 2.5 * d, b - 3.0 * d, b - 3.0 * d),
-                        (b - 3.0 * d) / 2.0,
-                        palette(Kind::Notes).0.unwrap_or(col(fg, 0)),
-                    );
+                    let _ = self.ring(p, r, 1.5 * d, col(fg, 100));
                 }
                 x += b + 7.0 * d;
             }
@@ -1368,7 +1398,11 @@ impl Mgr {
         if in_box && (row as usize) < clickable {
             if let Some(line) = all_lines.get(row as usize) {
                 if let Some(new) = azr_core::notes::toggle(&text, line.src) {
-                    if let Err(e) = std::fs::write(notes_path(), new) {
+                    let f = notes_path();
+                    if let Some(dir) = f.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Err(e) = std::fs::write(&f, new) {
                         log::line("widgets", &format!("notes write failed: {e}"));
                     }
                     log::line("widgets", &format!("notes toggle line {}", line.src));
@@ -1379,6 +1413,9 @@ impl Mgr {
         }
         let f = notes_path();
         if !f.exists() {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
             let _ = std::fs::write(&f, azr_core::notes::SAMPLE);
         }
         log::line("widgets", "notes open");
@@ -2556,5 +2593,33 @@ unsafe extern "system" fn gallery_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{measure, notes_fit, Style};
+
+    #[test]
+    fn notes_fit_binary_search_truncates_and_preserves_unicode() {
+        let px = 13;
+        let weight = 500;
+        let st = Style { px, weight };
+
+        assert_eq!(notes_fit("Short", px, weight, 500.0), "Short");
+        assert_eq!(notes_fit("", px, weight, 100.0), "");
+
+        let long = "Kiểm tra ghi chú tiếng Việt rất dài để cắt bằng dấu ba chấm";
+        let max = 120.0;
+        let fitted = notes_fit(long, px, weight, max);
+        assert!(fitted.ends_with('\u{2026}'));
+        assert!(measure(&fitted, &st).0 as f32 <= max);
+        // Binary search should pick the longest prefix that still fits.
+        let prefix_chars = fitted.chars().count() - 1;
+        let mut next: String = long.chars().take(prefix_chars + 1).collect();
+        next.push('\u{2026}');
+        assert!(measure(&next, &st).0 as f32 > max);
+
+        assert_eq!(notes_fit("Anything", px, weight, 0.0), "\u{2026}");
     }
 }

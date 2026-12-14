@@ -38,7 +38,7 @@ pub fn open(app: &TrayApp, anchor: (i32, i32)) -> bool {
     if azr_platform::tray::send_click(app, false, anchor) {
         return true;
     }
-    if app.hwnd == 0 && azr_platform::tray::invoke_uia(app) {
+    if azr_platform::tray::invoke_uia(app) {
         return true;
     }
     for &pid in &app.pids {

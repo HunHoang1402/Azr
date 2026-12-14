@@ -264,6 +264,9 @@ fn keep_on_top(hwnd: HWND) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => {
+            if lp.0 == 0 {
+                return LRESULT(0);
+            }
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
             if cds.dwData == 1 && !cds.lpData.is_null() {
                 let data = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
@@ -292,7 +295,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // Anything else apps send to "the taskbar" belongs to Explorer.
         WM_COMMAND | WM_SYSCOMMAND => forward(msg, wp, lp),
-        m if m >= WM_USER => forward(msg, wp, lp),
+        m if (WM_USER..0xC000).contains(&m) => forward(msg, wp, lp),
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -445,5 +448,11 @@ mod tests {
         d[0] = 0;
         assert!(parse(&d).is_none());
         assert!(parse(&[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn copydata_null_lparam_returns_zero() {
+        let res = unsafe { proc(HWND::default(), WM_COPYDATA, WPARAM(0), LPARAM(0)) };
+        assert_eq!(res.0, 0);
     }
 }

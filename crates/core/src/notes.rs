@@ -79,10 +79,28 @@ pub fn progress(text: &str) -> (usize, usize) {
     (done, total)
 }
 
+fn sanitize_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_nl = false;
+    for ch in s.trim().chars() {
+        if ch == '\r' || ch == '\n' {
+            if !prev_nl {
+                out.push(' ');
+                prev_nl = true;
+            }
+        } else {
+            out.push(ch);
+            prev_nl = false;
+        }
+    }
+    out
+}
+
 /// Append a plain note line, preserving BOM and CRLF/LF.
-/// Empty or whitespace-only notes leave `text` unchanged.
+/// Embedded line breaks are collapsed to spaces; empty or whitespace-only
+/// notes leave `text` unchanged.
 pub fn append_note(text: &str, note: &str) -> String {
-    let item = note.trim();
+    let item = sanitize_line(note);
     if item.is_empty() {
         return text.to_string();
     }
@@ -94,22 +112,23 @@ pub fn append_note(text: &str, note: &str) -> String {
         out.push('\u{feff}');
     }
     if body.is_empty() {
-        out.push_str(item);
+        out.push_str(&item);
         out.push_str(eol);
     } else {
         out.push_str(body);
         if !body.ends_with('\n') {
             out.push_str(eol);
         }
-        out.push_str(item);
+        out.push_str(&item);
         out.push_str(eol);
     }
     out
 }
 
 /// Append a checklist item `- [ ] <trimmed>`, preserving BOM and CRLF/LF.
+/// Embedded line breaks are collapsed to spaces.
 pub fn append_todo(text: &str, item: &str) -> String {
-    let trimmed = item.trim();
+    let trimmed = sanitize_line(item);
     if trimmed.is_empty() {
         return text.to_string();
     }
@@ -247,6 +266,21 @@ mod tests {
             "\u{feff}Notes\r\n- [ ] ship fix\r\n"
         );
         assert_eq!(append_todo("Notes\n", "   "), "Notes\n");
+    }
+
+    #[test]
+    fn append_collapses_embedded_newlines() {
+        assert_eq!(append_note("a\n", "line 1\nline 2"), "a\nline 1 line 2\n");
+        assert_eq!(
+            append_note("a\r\n", "  line 1\r\n\r\nline 2  "),
+            "a\r\nline 1 line 2\r\n"
+        );
+        assert_eq!(append_note("a\n", "\r\n  \n"), "a\n");
+        assert_eq!(
+            append_todo("", "first\r\nsecond\nthird"),
+            "- [ ] first second third\n"
+        );
+        assert_eq!(append_todo("a\n", "\n\r\n"), "a\n");
     }
 
     #[test]

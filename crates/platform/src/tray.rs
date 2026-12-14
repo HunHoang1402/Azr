@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -12,8 +13,8 @@ use windows::Win32::System::Registry::{
     REG_BINARY, REG_DWORD, REG_SZ,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, TreeScope_Descendants,
-    UIA_ButtonControlTypeId, UIA_InvokePatternId,
+    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationInvokePattern,
+    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_InvokePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, PostMessageW, SetForegroundWindow, WM_CONTEXTMENU,
@@ -264,7 +265,11 @@ fn exe_paths(text: &str) -> Vec<String> {
                 j += 1;
             }
             let candidate: String = chars[i..j].iter().collect();
-            if let Some(pos) = candidate.to_lowercase().rfind(".exe") {
+            if let Some(pos) = candidate
+                .as_bytes()
+                .windows(4)
+                .rposition(|w| w.eq_ignore_ascii_case(b".exe"))
+            {
                 out.push(candidate[..pos + 4].to_string());
             }
             i = j;
@@ -294,8 +299,10 @@ fn stream_names() -> Vec<String> {
         }
         if let Some(buf) = read_binary(key, "IconStreams") {
             let units: Vec<u16> = buf
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
                 .collect();
             let decoded: String = String::from_utf16_lossy(&units)
                 .chars()
@@ -462,26 +469,48 @@ fn overflow_window() -> Option<HWND> {
     }
 }
 
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn create_uia() -> Option<IUIAutomation2> {
+    unsafe {
+        let uia: IUIAutomation2 =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = uia.SetConnectionTimeout(200);
+        let _ = uia.SetTransactionTimeout(250);
+        Some(uia)
+    }
+}
+
 /// Reads live notification-area icons directly from Windows UI Automation
 /// (`Shell_TrayWnd` for pinned icons, `TopLevelWindowForOverflowXamlIsland` /
 /// `NotifyIconOverflowWindow` for overflow icons).
 fn read_live_uia_icons() -> Vec<LiveUiaIcon> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let Ok(uia): Result<IUIAutomation, _> =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-        else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        if let Some(tb) = crate::shell::taskbar::real_tray() {
-            out.extend(read_uia_window(&uia, tb, false));
-        }
-        if let Some(ov) = overflow_window() {
-            out.extend(read_uia_window(&uia, ov, true));
-        }
-        out
+    let _com = ComGuard::init_sta();
+    let Some(uia) = create_uia() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(tb) = crate::shell::taskbar::real_tray() {
+        out.extend(read_uia_window(&uia, tb, false));
     }
+    if let Some(ov) = overflow_window() {
+        out.extend(read_uia_window(&uia, ov, true));
+    }
+    out
 }
 
 fn match_process_for_uia(
@@ -675,13 +704,11 @@ fn from_listener(own_pid: u32, reg: &[(String, String, bool)]) -> Vec<TrayApp> {
 }
 
 fn uia_invoke_in_window(hwnd: HWND, match_fn: &dyn Fn(&str, &str) -> bool) -> bool {
+    let _com = ComGuard::init_sta();
+    let Some(uia) = create_uia() else {
+        return false;
+    };
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let Ok(uia): Result<IUIAutomation, _> =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-        else {
-            return false;
-        };
         let Ok(root) = uia.ElementFromHandle(hwnd) else {
             return false;
         };
@@ -1017,6 +1044,17 @@ mod tests {
     #[test]
     fn ignores_paths_without_exe() {
         assert!(exe_paths("C:\\Windows\\notepad.txt").is_empty());
+    }
+
+    #[test]
+    fn exe_paths_handles_unicode_case_expansion() {
+        // Turkish dotted capital I ('\u{0130}', 2 UTF-8 bytes) lowercases to
+        // "i\u{0307}" (3 UTF-8 bytes), which must not cause a byte-index panic.
+        let path = "C:\\Users\\\u{0130}stanbul\\App\\Tool.EXE trailing";
+        assert_eq!(
+            exe_paths(path),
+            vec!["C:\\Users\\\u{0130}stanbul\\App\\Tool.EXE"]
+        );
     }
 
     #[test]

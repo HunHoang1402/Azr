@@ -1920,6 +1920,9 @@ impl Bar {
         self.tray_context = None;
         if id == TRAY {
             self.tray_list = crate::trayapps::list();
+            let active: std::collections::HashSet<String> =
+                self.tray_list.iter().map(tray_icon_key).collect();
+            self.tray_icons.retain(|k, _| active.contains(k));
             for app in &self.tray_list {
                 self.tray_icons
                     .entry(tray_icon_key(app))
