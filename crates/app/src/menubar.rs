@@ -1,6 +1,7 @@
 use crate::dock::menu::{Card, Item, Menu, MENU_CLOSE, MENU_PICK};
 use crate::popup::Popup;
 use crate::{prefs, services};
+use azr_core::barhide::{Action, BarAutoHide};
 use azr_core::menubar::{self as lay, Gap, Item as LItem, Placed};
 use azr_platform::icons::Bitmap;
 use azr_platform::text::{measure, render, render_icon, Style};
@@ -10,10 +11,13 @@ use azr_ui::gfx::Gfx;
 use azr_ui::glass::Tier;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::Instant;
 use windows::core::w;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Color;
 use windows::UI::Composition::{
@@ -27,6 +31,7 @@ const WM_NOTCH: u32 = WM_APP + 71;
 const WM_TEST_NET: u32 = WM_APP + 75;
 const WM_INPUT_UTILITY: u32 = WM_APP + 79;
 const WM_INPUT_SWITCH: u32 = WM_APP + 78;
+const WM_POKE: u32 = WM_APP + 77;
 const T_CLOCK: usize = 1;
 const T_STATUS: usize = 2;
 const T_POWER: usize = 15;
@@ -35,6 +40,8 @@ const T_FS: usize = 4;
 const T_SIG: usize = 5;
 const T_INPUT: usize = 7;
 const T_MENU_SWITCH: usize = 6;
+const T_AUTOHIDE: usize = 16;
+const T_AUTOHIDE_WIN: usize = 17;
 const BAR_W: i32 = 600;
 const APP_W: i32 = 800;
 
@@ -108,6 +115,8 @@ struct Bar {
     input_reply:
         Option<std::sync::mpsc::Receiver<Option<(azr_platform::tray::TrayApp, Option<char>)>>>,
     input_switch_reply: Option<std::sync::mpsc::Receiver<Option<char>>>,
+    autohide: bool,
+    auto: BarAutoHide,
 }
 
 struct Ctl {
@@ -238,6 +247,7 @@ pub fn refresh_battery() {
 }
 
 fn apply_prefs() {
+    sync_autohide_timer();
     let want = prefs::get().menubar;
     let have = BAR.with(|c| c.borrow().is_some());
     if want && !have {
@@ -283,6 +293,7 @@ fn apply_prefs() {
             let display = crate::display::selected();
             let want_dpi = display.dpi() * prefs::ui_scale();
             (want_dpi - b.dpi).abs() > 0.01
+                || b.autohide != prefs::get().menubar_autohide
                 || b.screen != display.size()
                 || (b.popup.rect.0, b.popup.rect.1) != display.origin()
         })
@@ -306,6 +317,48 @@ fn apply_prefs() {
             b.render();
         });
     }
+}
+
+/// Run an auto-hide check now. The notch calls this on mouse moves: while it animates,
+/// low-priority WM_TIMER messages on this thread can be starved, so the top edge above
+/// the notch would never reveal the bar.
+pub fn poke_autohide() {
+    CTL.with(|c| {
+        if let Some(ctl) = c.borrow().as_ref() {
+            unsafe {
+                let _ = PostMessageW(Some(ctl.hwnd), WM_POKE, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+fn unhide_timer() {
+    CTL.with(|c| {
+        if let Some(ctl) = c.borrow().as_ref() {
+            unsafe {
+                let _ = KillTimer(Some(ctl.hwnd), T_AUTOHIDE_WIN);
+            }
+        }
+    });
+}
+
+// ponytail: polls the cursor every 32 ms while auto-hide is on; switch to an edge strip
+// window like the dock's if this ever shows up in CPU usage.
+fn sync_autohide_timer() {
+    let s = prefs::get();
+    let on = s.menubar && s.menubar_autohide;
+    CTL.with(|c| {
+        if let Some(ctl) = c.borrow().as_ref() {
+            unsafe {
+                if on {
+                    SetTimer(Some(ctl.hwnd), T_AUTOHIDE, 32, None);
+                } else {
+                    let _ = KillTimer(Some(ctl.hwnd), T_AUTOHIDE);
+                    let _ = KillTimer(Some(ctl.hwnd), T_AUTOHIDE_WIN);
+                }
+            }
+        }
+    });
 }
 
 fn create(comp: &Compositor) -> windows_core::Result<Box<Bar>> {
@@ -351,7 +404,12 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Bar>> {
     let mut menu = Menu::new(comp, popup.hwnd, dpi, screen, tier)?;
     menu.set_work_area(display.bounds);
     popup.show();
-    shell::appbar::reserve_top(popup.hwnd, screen.0, h);
+    let autohide = prefs::get().menubar_autohide;
+    if autohide {
+        shell::appbar::release_top();
+    } else {
+        shell::appbar::reserve_top(popup.hwnd, screen.0, h);
+    }
     unsafe {
         SetTimer(
             Some(popup.hwnd),
@@ -441,6 +499,8 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Bar>> {
         input_utility: None,
         input_reply: None,
         input_switch_reply: None,
+        autohide,
+        auto: BarAutoHide::default(),
     });
     bar.apply_bg();
     bar.refresh_input_utility();
@@ -466,6 +526,23 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_bar(|b| {
                 b.check_fullscreen();
                 b.recheck_color();
+            });
+            LRESULT(0)
+        }
+        WM_POKE => {
+            with_bar(|b| b.autohide_tick());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == T_AUTOHIDE => {
+            with_bar(|b| b.autohide_tick());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == T_AUTOHIDE_WIN => {
+            let _ = KillTimer(Some(hwnd), T_AUTOHIDE_WIN);
+            with_bar(|b| {
+                if b.auto.hidden() {
+                    b.popup.hide();
+                }
             });
             LRESULT(0)
         }
@@ -653,16 +730,86 @@ impl Bar {
         let full = crate::fullscreen::on_window(self.popup.hwnd);
         if full != self.fullscreen {
             self.fullscreen = full;
+            log::line("menubar", &format!("fullscreen={full}"));
             if full {
                 self.close_menu();
                 self.popup.hide();
             } else {
+                self.auto.show();
+                unhide_timer();
                 self.relayout();
                 self.render();
                 self.popup.show();
+                self.slide(0.0);
                 crate::topmost::request_raise();
             }
         }
+    }
+
+    fn apply_autohide(&mut self, action: Action) {
+        match action {
+            Action::None => {}
+            Action::Show => {
+                log::line("menubar", "autohide: tampil");
+                unhide_timer();
+                self.relayout();
+                self.render();
+                self.popup.show();
+                self.slide(0.0);
+                crate::topmost::request_raise();
+            }
+            Action::Hide => {
+                log::line("menubar", "autohide: sembunyi");
+                self.hover = None;
+                self.slide(-(self.h as f32) - 2.0);
+                // Hide the window once the slide is done, so it stops catching clicks.
+                CTL.with(|c| {
+                    if let Some(ctl) = c.borrow().as_ref() {
+                        unsafe {
+                            SetTimer(Some(ctl.hwnd), T_AUTOHIDE_WIN, 350, None);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Spring the whole bar (glass and content) vertically, same feel as the dock.
+    fn slide(&self, y: f32) {
+        use windows_core::Interface;
+        if let Ok(obj) = self
+            .popup
+            .root()
+            .cast::<windows::UI::Composition::CompositionObject>()
+        {
+            crate::notch::spring(&self.comp, &obj, "Offset.Y", y, 0.78, 150);
+        }
+    }
+
+    fn autohide_tick(&mut self) {
+        if !self.autohide || self.fullscreen {
+            return;
+        }
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_err() {
+            return;
+        }
+        let busy = self.open.is_some()
+            || self.menu.is_open()
+            || crate::controlcenter::is_open()
+            || crate::netmenu::is_open();
+        let dragging = unsafe {
+            GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+        };
+        let action = self.auto.tick(
+            Instant::now(),
+            (p.x, p.y),
+            self.popup.rect,
+            self.dpi,
+            busy,
+            dragging,
+        );
+        self.apply_autohide(action);
     }
 
     fn refresh_app(&mut self) -> bool {

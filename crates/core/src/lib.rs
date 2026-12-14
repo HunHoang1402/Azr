@@ -1,4 +1,5 @@
 pub mod appcat;
+pub mod barhide;
 pub mod controls;
 pub mod dock;
 pub mod genie;

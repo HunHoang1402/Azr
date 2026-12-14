@@ -2284,6 +2284,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            crate::menubar::poke_autohide();
             let (x, y) = xy(lp);
             with(hwnd, |d| {
                 d.on_drag(x);

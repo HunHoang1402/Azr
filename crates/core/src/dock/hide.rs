@@ -47,6 +47,10 @@ impl RevealZone {
     }
 
     pub fn should_reveal(&mut self, now: Instant, inside: bool) -> bool {
+        self.should_reveal_after(now, inside, Duration::from_millis(110))
+    }
+
+    pub fn should_reveal_after(&mut self, now: Instant, inside: bool, dwell: Duration) -> bool {
         if !inside {
             self.waiting_for_exit = false;
             self.entered_at = None;
@@ -56,7 +60,7 @@ impl RevealZone {
             return false;
         }
         let entered = *self.entered_at.get_or_insert(now);
-        if now.saturating_duration_since(entered) < Duration::from_millis(110) {
+        if now.saturating_duration_since(entered) < dwell {
             return false;
         }
         self.waiting_for_exit = true;

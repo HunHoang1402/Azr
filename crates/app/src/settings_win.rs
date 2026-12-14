@@ -188,6 +188,7 @@ enum Action {
     Clock24,
     DesktopButton,
     TrayButton,
+    BarAutohide,
     BarStyle(u8),
     HotCycle(usize),
     HotAction(usize, azr_core::settings::HotAction),
@@ -2143,6 +2144,11 @@ impl Win {
                                 s.menubar_tray,
                                 Action::TrayButton,
                             ),
+                            RowDef::Toggle(
+                                prefs::tr("Automatically hide the menu bar"),
+                                s.menubar_autohide,
+                                Action::BarAutohide,
+                            ),
                             RowDef::Segments(
                                 prefs::tr("Battery percentage"),
                                 vec![
@@ -3684,6 +3690,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     prefs::update(|s| s.menubar_desktop = !s.menubar_desktop)
                 }
                 Some(Action::TrayButton) => prefs::update(|s| s.menubar_tray = !s.menubar_tray),
+                Some(Action::BarAutohide) => {
+                    prefs::update(|s| s.menubar_autohide = !s.menubar_autohide)
+                }
                 Some(Action::DockOn) => prefs::update(|s| s.dock_enabled = !s.dock_enabled),
                 Some(Action::NotchOn) => prefs::update(|s| s.notch_enabled = !s.notch_enabled),
                 Some(Action::Refraction) => prefs::update(|s| s.refraction = !s.refraction),

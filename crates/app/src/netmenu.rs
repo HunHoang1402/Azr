@@ -173,6 +173,10 @@ pub fn show(comp: &Compositor, which: Which, anchor: Anchor, dpi: f32) {
     });
 }
 
+pub fn is_open() -> bool {
+    with(|n| n.menu.as_ref().is_some_and(|m| m.is_open())).unwrap_or(false)
+}
+
 pub fn test_toggle_others() {
     with(|n| n.pick(ID_OTHERS));
 }

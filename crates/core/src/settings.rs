@@ -319,6 +319,7 @@ pub struct Settings {
     pub menubar_style: BarStyle,
     pub menubar_desktop: bool,
     pub menubar_tray: bool,
+    pub menubar_autohide: bool,
     pub hot: [HotAction; 4],
     pub stage: bool,
     pub switcher: bool,
@@ -403,6 +404,7 @@ impl Default for Settings {
             menubar_style: BarStyle::Dark,
             menubar_desktop: false,
             menubar_tray: false,
+            menubar_autohide: false,
             hot: [HotAction::None; 4],
             stage: false,
             switcher: true,
@@ -803,6 +805,11 @@ impl Settings {
                         s.menubar_tray = b;
                     }
                 }
+                "menubar_autohide" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.menubar_autohide = b;
+                    }
+                }
                 "menubar_material" => {
                     if let Some(b) = parse_bool(v) {
                         s.menubar_material = b;
@@ -972,6 +979,7 @@ impl Settings {
         }
         text.push_str(&format!("dock_hide_delay={}\n", self.dock_hide_delay));
         text.push_str(&format!("main_display={}\n", self.main_display));
+        text.push_str(&format!("menubar_autohide={}\n", self.menubar_autohide));
         text.push_str(&format!(
             "quick_power_actions={}\n",
             self.quick_power_actions
@@ -1226,6 +1234,10 @@ menubar_style=glass
         assert_eq!(Settings::parse("dock_hide_delay=8").dock_hide_delay, 3);
         let fast = Settings::parse("dock_hide_delay=1");
         assert_eq!(Settings::parse(&fast.serialize()).dock_hide_delay, 1);
+        assert!(!Settings::default().menubar_autohide);
+        let on = Settings::parse("menubar_autohide=true");
+        assert!(on.menubar_autohide);
+        assert!(Settings::parse(&on.serialize()).menubar_autohide);
         let d = Settings::default();
         assert!(
             !d.takeover && d.menubar && d.notch_enabled && d.dock_enabled && d.notch.reserves()
