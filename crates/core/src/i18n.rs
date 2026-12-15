@@ -144,6 +144,7 @@ const VI: &[(&str, &str)] = &[
     ("Show tray button", "Nút khay hệ thống"),
     ("Tray apps", "Ứng dụng khay hệ thống"),
     ("No tray apps", "Không có ứng dụng khay hệ thống"),
+    ("App Menu", "Menu ứng dụng"),
     ("Window manager", "Quản lý cửa sổ"),
     ("Notification Center", "Trung tâm thông báo"),
     ("Enable window manager", "Bật quản lý cửa sổ"),

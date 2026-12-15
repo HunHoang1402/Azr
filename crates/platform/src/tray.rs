@@ -47,14 +47,113 @@ const SYSTEM_TRAY: &[&str] = &[
     // Desktop browsers / system tools that leave stale NotifyIconSettings entries
     // even when running as normal windows without an active tray icon.
     "msedge.exe",
+    "msedgewebview2.exe",
     "chrome.exe",
     "firefox.exe",
     "brave.exe",
     "opera.exe",
     "taskmgr.exe",
+    "phoneexperiencehost.exe",
+    "widgets.exe",
+    "widgetservice.exe",
     "zalocall.exe",
     "mpc-hc64_nvo.exe",
 ];
+
+fn is_system_tray(exe: &str) -> bool {
+    let lower = exe.trim().to_ascii_lowercase();
+    SYSTEM_TRAY.contains(&lower.as_str())
+}
+
+fn is_generic_host(exe: &str) -> bool {
+    matches!(
+        exe.to_ascii_lowercase().as_str(),
+        "python.exe"
+            | "pythonw.exe"
+            | "javaw.exe"
+            | "java.exe"
+            | "node.exe"
+            | "electron.exe"
+            | "dotnet.exe"
+    )
+}
+
+fn tray_score(a: &TrayApp) -> u8 {
+    let mut s = 0u8;
+    if a.hwnd != 0 && a.callback != 0 {
+        s += 4;
+    }
+    if a.hicon != 0 {
+        s += 2;
+    }
+    if !a.uia_id.is_empty() {
+        s += 1;
+    }
+    s
+}
+
+/// Removes system/background noise and collapses duplicate tray icons (such as
+/// restarted scripts or multi-process apps registering multiple icons) while
+/// keeping the most interactive entry and preserving all associated PIDs.
+fn dedup_tray_apps(apps: Vec<TrayApp>) -> Vec<TrayApp> {
+    let mut out: Vec<TrayApp> = Vec::new();
+    for app in apps {
+        if !app.exe.is_empty() && is_system_tray(&app.exe) {
+            continue;
+        }
+        let name_key = app.name.trim().to_lowercase();
+        let exe_key = app.exe.to_ascii_lowercase();
+        let generic = exe_key.is_empty() || is_generic_host(&exe_key);
+        let existing_idx = out.iter().position(|o| {
+            let same_name = !name_key.is_empty() && o.name.trim().to_lowercase() == name_key;
+            let same_exe = !generic && o.exe.eq_ignore_ascii_case(&exe_key);
+            same_name || same_exe
+        });
+        if let Some(idx) = existing_idx {
+            let cur = &mut out[idx];
+            let incoming_better = tray_score(&app) > tray_score(cur);
+            if incoming_better {
+                let mut pids = cur.pids.clone();
+                pids.extend(&app.pids);
+                pids.sort_unstable();
+                pids.dedup();
+                let promoted = cur.promoted || app.promoted;
+                let uia_id = if !app.uia_id.is_empty() {
+                    app.uia_id
+                } else {
+                    cur.uia_id.clone()
+                };
+                let path = if !app.path.is_empty() {
+                    app.path
+                } else {
+                    cur.path.clone()
+                };
+                *cur = TrayApp {
+                    pids,
+                    promoted,
+                    uia_id,
+                    path,
+                    ..app
+                };
+            } else {
+                cur.pids.extend(&app.pids);
+                cur.pids.sort_unstable();
+                cur.pids.dedup();
+                cur.promoted |= app.promoted;
+                if cur.uia_id.is_empty() && !app.uia_id.is_empty() {
+                    cur.uia_id = app.uia_id;
+                }
+                if cur.path.is_empty() && !app.path.is_empty() {
+                    cur.path = app.path;
+                }
+            }
+        } else {
+            out.push(app);
+        }
+    }
+    out.sort_by_key(|a| a.name.to_lowercase());
+    out
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayApp {
@@ -570,15 +669,14 @@ pub fn tray_apps(own_pid: u32) -> Vec<TrayApp> {
         // process is known.
         let mut out = from_listener(own_pid, &reg);
         for a in live {
-            if !a.path.is_empty() && a.exe != "explorer.exe" && !out.iter().any(|o| o.exe == a.exe)
-            {
+            if !a.path.is_empty() && !is_system_tray(&a.exe) {
                 out.push(a);
             }
         }
-        return out;
+        return dedup_tray_apps(out);
     }
     if !live.is_empty() {
-        return live;
+        return dedup_tray_apps(live);
     }
     let mut tips: HashMap<String, (String, bool)> = HashMap::new();
     if !reg.is_empty() {
@@ -640,6 +738,9 @@ fn uia_apps(
         }
         let (exe, path, pids) = match_process_for_uia(&item, reg, running)
             .unwrap_or_else(|| (item.name.to_lowercase(), String::new(), Vec::new()));
+        if is_system_tray(&exe) {
+            continue;
+        }
         let key = if !item.uia_id.is_empty() {
             item.uia_id.to_lowercase()
         } else {
@@ -674,9 +775,9 @@ fn from_listener(own_pid: u32, reg: &[(String, String, bool)]) -> Vec<TrayApp> {
         }
         let path = enumerate::exe_path_of_pid(pid).unwrap_or_default();
         let exe = file_name(&path);
-        // Volume, network and Bluetooth icons belong to Explorer; Azr's menu
-        // bar has its own controls for them.
-        if exe == "explorer.exe" {
+        // Volume, network, Bluetooth, and built-in Windows/browser noise are
+        // excluded so only real user tray apps appear.
+        if is_system_tray(&exe) {
             continue;
         }
         let tip = icon.tip.lines().next().unwrap_or("").trim().to_string();
@@ -1061,5 +1162,67 @@ mod tests {
     fn display_name_falls_back_through_sources() {
         assert_eq!(display_name("x.exe", "Nice Name", None), "Nice Name");
         assert_eq!(display_name("whatsapp.root.exe", "", None), "Whatsapp");
+    }
+
+    #[test]
+    fn dedup_filters_system_tray_and_merges_duplicates() {
+        let apps = vec![
+            TrayApp {
+                name: "Microsoft Edge".into(),
+                exe: "msedge.exe".into(),
+                pids: vec![10],
+                ..Default::default()
+            },
+            TrayApp {
+                name: "Phoneexperiencehost".into(),
+                exe: "PhoneExperienceHost.exe".into(),
+                pids: vec![11],
+                ..Default::default()
+            },
+            TrayApp {
+                name: "AWING Auto-Connect".into(),
+                exe: "pythonw.exe".into(),
+                pids: vec![20],
+                ..Default::default()
+            },
+            TrayApp {
+                name: "AWING Auto-Connect".into(),
+                exe: "pythonw.exe".into(),
+                pids: vec![21],
+                hwnd: 1234,
+                callback: 0x8001,
+                hicon: 99,
+                ..Default::default()
+            },
+            TrayApp {
+                name: "Other Python Tool".into(),
+                exe: "pythonw.exe".into(),
+                pids: vec![22],
+                ..Default::default()
+            },
+            TrayApp {
+                name: "NVIDIA Settings".into(),
+                exe: "nvcontainer.exe".into(),
+                pids: vec![30],
+                uia_id: "id1".into(),
+                ..Default::default()
+            },
+            TrayApp {
+                name: "NVIDIA Settings".into(),
+                exe: "nvcontainer.exe".into(),
+                pids: vec![31],
+                uia_id: "id2".into(),
+                ..Default::default()
+            },
+        ];
+        let out = dedup_tray_apps(apps);
+        let names: Vec<&str> = out.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["AWING Auto-Connect", "NVIDIA Settings", "Other Python Tool"]
+        );
+        assert_eq!(out[0].pids, vec![20, 21]);
+        assert_eq!(out[0].hicon, 99);
+        assert_eq!(out[1].pids, vec![30, 31]);
     }
 }

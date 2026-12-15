@@ -66,6 +66,7 @@ const TRAY_CMD: usize = 90_000;
 const TRAY_CONTEXT: usize = 91_000;
 const TRAY_CONTEXT_OPEN: usize = 92_000;
 const TRAY_CONTEXT_CLOSE: usize = 92_001;
+const TRAY_CONTEXT_MENU: usize = 92_002;
 const TRAY_CARD: Card = Card {
     radius: 10.0,
     pad: 4.0,
@@ -2223,6 +2224,12 @@ impl Bar {
             Item::action(TRAY_CONTEXT_OPEN, &prefs::tr("Open"), true)
                 .with_sym(Some(azr_core::symbols::Sym::ChevronRight)),
             Item::action(
+                TRAY_CONTEXT_MENU,
+                &prefs::tr("App Menu"),
+                app.hwnd != 0 && app.callback != 0,
+            )
+            .with_sym(Some(azr_core::symbols::Sym::Grid)),
+            Item::action(
                 TRAY_CONTEXT_CLOSE,
                 &prefs::tr("Close"),
                 crate::trayapps::close_window(app).is_some(),
@@ -2292,10 +2299,12 @@ impl Bar {
         let tray_context = self.tray_context;
         let target = self.menu_target;
         self.close_menu();
-        if matches!(cmd, TRAY_CONTEXT_OPEN | TRAY_CONTEXT_CLOSE) {
+        if matches!(cmd, TRAY_CONTEXT_OPEN | TRAY_CONTEXT_MENU | TRAY_CONTEXT_CLOSE) {
             if let Some(app) = tray_context.and_then(|i| self.tray_list.get(i)) {
                 if cmd == TRAY_CONTEXT_OPEN {
                     crate::trayapps::open(app, self.tray_anchor());
+                } else if cmd == TRAY_CONTEXT_MENU {
+                    azr_platform::tray::send_click(app, true, self.tray_anchor());
                 } else if let Some(hwnd) = crate::trayapps::close_window(app) {
                     focus::request_close(hwnd);
                 }
