@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, FindWindowW, GetMessageW,
     GetWindowRect, IsWindow, PostMessageW, RegisterClassW, RegisterWindowMessageW,
     SendMessageTimeoutW, SetTimer, SetWindowPos, TranslateMessage, HWND_BROADCAST, HWND_MESSAGE,
-    HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_COMMAND,
+    HWND_NOTOPMOST, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_COMMAND,
     WM_COPYDATA, WM_SYSCOMMAND, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
@@ -203,6 +203,25 @@ pub fn icons() -> Vec<TrayIcon> {
 pub fn active() -> bool {
     let own = OWN.load(Ordering::Relaxed);
     own != 0 && unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.is_ok_and(|h| h.0 as isize == own)
+}
+
+/// Runs `f` with the stand-in dropped out of the topmost band, so the shell's own
+/// appbar calls (`SHAppBarMessage` looks `Shell_TrayWnd` up by class) reach Explorer
+/// instead of being swallowed by the stand-in. `keep_on_top` restores it within 1 s.
+// ponytail: other apps' tray messages in this few-ms window go to Explorer directly.
+pub fn with_real_first<R>(f: impl FnOnce() -> R) -> R {
+    let own = OWN.load(Ordering::Relaxed);
+    if own == 0 {
+        return f();
+    }
+    let h = HWND(own as *mut _);
+    let place = |after| unsafe {
+        let _ = SetWindowPos(h, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    };
+    place(HWND_NOTOPMOST);
+    let r = f();
+    place(HWND_TOPMOST);
+    r
 }
 
 fn notify() {

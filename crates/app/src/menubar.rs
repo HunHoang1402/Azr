@@ -266,6 +266,19 @@ pub fn refresh_battery() {
     });
 }
 
+/// Work area settles asynchronously after the appbar is registered; then re-fit maximized windows.
+fn refit_later(hwnd: isize, w: i32, h: i32) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(4000));
+        log::line("menubar", &format!("sebelum ulang kerja={:?}", shell::appbar::work_area()));
+        shell::appbar::release_top();
+        let r = shell::appbar::reserve_top(windows::Win32::Foundation::HWND(hwnd as *mut _), w, h);
+        std::thread::sleep(Duration::from_millis(300));
+        log::line("menubar", &format!("appbar ulang={r:?} kerja={:?}", shell::appbar::work_area()));
+        shell::appbar::refit_maximized();
+    });
+}
+
 fn apply_prefs() {
     sync_autohide_timer();
     let s = prefs::get();
@@ -433,11 +446,10 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Bar>> {
     menu.set_work_area(display.bounds);
     popup.show();
     let autohide = prefs::get().menubar_autohide;
-    if autohide {
-        shell::appbar::release_top();
-    } else {
-        shell::appbar::reserve_top(popup.hwnd, screen.0, h);
-    }
+    // The strip stays reserved while the bar auto-hides, so windows never move or sit under it.
+    let r = shell::appbar::reserve_top(popup.hwnd, screen.0, h);
+    log::line("menubar", &format!("appbar atas h={h} hasil={r:?} kerja={:?}", shell::appbar::work_area()));
+    refit_later(popup.hwnd.0 as isize, screen.0, h);
     unsafe {
         SetTimer(
             Some(popup.hwnd),
