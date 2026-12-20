@@ -270,10 +270,25 @@ pub fn refresh_battery() {
 fn refit_later(hwnd: isize, w: i32, h: i32) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(4000));
+        let held = || shell::appbar::work_area().1 >= h;
         log::line("menubar", &format!("sebelum ulang kerja={:?}", shell::appbar::work_area()));
-        shell::appbar::release_top();
-        let r = shell::appbar::reserve_top(windows::Win32::Foundation::HWND(hwnd as *mut _), w, h);
-        std::thread::sleep(Duration::from_millis(300));
+        // The first reservation is the one that sticks: releasing and re-adding the strip
+        // can leave the work area at Y=0. Only re-add it if it really was lost.
+        for _ in 0..10 {
+            if held() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let mut r = None;
+        for _ in 0..3 {
+            if held() {
+                break;
+            }
+            shell::appbar::release_top();
+            r = shell::appbar::reserve_top(windows::Win32::Foundation::HWND(hwnd as *mut _), w, h);
+            std::thread::sleep(Duration::from_millis(1500));
+        }
         log::line("menubar", &format!("appbar ulang={r:?} kerja={:?}", shell::appbar::work_area()));
         shell::appbar::refit_maximized();
     });

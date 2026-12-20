@@ -210,7 +210,16 @@ pub fn active() -> bool {
 /// instead of being swallowed by the stand-in. `keep_on_top` restores it within 1 s.
 // ponytail: other apps' tray messages in this few-ms window go to Explorer directly.
 pub fn with_real_first<R>(f: impl FnOnce() -> R) -> R {
-    let own = OWN.load(Ordering::Relaxed);
+    let mut own = OWN.load(Ordering::Relaxed);
+    // Right after `start` the stand-in may already be findable by class before OWN is
+    // stored; calling now would hit it. Give the listener thread a moment to publish it.
+    for _ in 0..50 {
+        if own != 0 || !STARTED.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        own = OWN.load(Ordering::Relaxed);
+    }
     if own == 0 {
         return f();
     }
